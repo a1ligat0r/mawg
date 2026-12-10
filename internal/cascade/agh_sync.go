@@ -19,11 +19,11 @@ import (
 // синку agh, остальное - руки пользователя и не пересматривается.
 const AghRuleName = "agh"
 
-// SniqSkipGroup - служебные группы не трогаем (126-док): каскады, путь
+// AghSkipGroup - служебные группы не трогаем (126-док): каскады, путь
 // зонного DNS и туннель DNS-каскада живут своей синхронизацией; префиксы
 // те же, что в web isServiceGroup (dnszones.go). Поллер rotator тем же
 // предикатом отбирает группы для матчинга.
-func SniqSkipGroup(name string) bool {
+func AghSkipGroup(name string) bool {
 	return strings.HasPrefix(name, serviceGroupPrefix) ||
 		strings.HasPrefix(name, "dnszone-") || name == "dns-tunnel"
 }
@@ -88,7 +88,7 @@ func (m *Manager) SyncAghRules(ctx context.Context, learned map[string][]string)
 	drift := false
 	for _, g := range groups {
 		want := learned[g.ID]
-		if SniqSkipGroup(g.Name) {
+		if AghSkipGroup(g.Name) {
 			// служебным managed не положен вовсе - чистим, если завелись
 			for _, r := range g.Rules {
 				if aghManaged(r) {
@@ -117,7 +117,7 @@ func (m *Manager) SyncAghRules(ctx context.Context, learned map[string][]string)
 			for gi := range groups {
 				g := &groups[gi]
 				plan := aghDiff(g.Rules, learned[g.ID])
-				if SniqSkipGroup(g.Name) {
+				if AghSkipGroup(g.Name) {
 					plan = aghDiff(g.Rules, nil)
 				}
 				if plan.empty() {

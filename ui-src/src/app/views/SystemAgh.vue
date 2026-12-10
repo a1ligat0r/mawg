@@ -22,7 +22,7 @@ async function refresh(): Promise<void> {
     url.value = status.value.url || url.value
     enabled.value = status.value.enabled
   } catch (e) {
-    push(e instanceof Error ? e.message : 'Не удалось прочитать статус AGH', 'error')
+    push(e instanceof Error ? e.message : 'Не удалось прочитать статус AGH', true)
   }
 }
 async function save(): Promise<void> {
@@ -33,7 +33,7 @@ async function save(): Promise<void> {
     await refresh()
     push('Настройки AdGuard Home сохранены')
   } catch (e) {
-    push(e instanceof Error ? e.message : 'Ошибка сохранения AGH', 'error')
+    push(e instanceof Error ? e.message : 'Ошибка сохранения AGH', true)
   } finally {
     busy.value = false
   }

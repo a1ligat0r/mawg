@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { api } from '../../api'
+import { api } from '../../api/client'
 import { useToast } from '../../stores/toast'
 
 type AghStatus = {

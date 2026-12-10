@@ -1,49 +1,75 @@
 package web
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"net/http"
-	"time"
+ "context"
+ "encoding/base64"
+ "encoding/json"
+ "fmt"
+ "io"
+ "net/http"
+ "os"
+ "path/filepath"
+ "time"
 
-	"mawg/internal/sniq"
+ "mawg/internal/agh"
+ "mawg/internal/sniq"
 )
 
-func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
-	enabled, url, _ := s.store.AghSettings()
-	client := sniq.New(url, "")
-	out := map[string]any{"enabled": enabled, "url": url}
-	out["healthy"] = client.Healthz(r.Context())
-	if out["healthy"] == true {
-		if version, err := client.Version(r.Context()); err == nil { out["version"] = version }
-		if stats, err := client.Stats(r.Context()); err == nil { out["stats"] = stats }
-	}
-	if s.engine != nil {
-		st := s.engine.AghStatus()
-		out["learned"] = map[string]any{"groups": st.Groups, "total": st.Total}
-		out["lastError"], out["lastOk"] = st.LastError, st.LastOK
-	}
-	writeJSON(w, http.StatusOK, out)
-}
+func (s *Server) aghPaths() agh.Paths { return agh.PathsFor(s.backend.Name()) }
+func (s *Server) aghClient() *sniq.Client { _,url,token:=s.store.AghSettings(); return sniq.New(url,token) }
+func aghMarkerVersion(p agh.Paths)string{b,e:=os.ReadFile(filepath.Join(p.MarkerDir,".installed-by-mawg"));if e!=nil{return ""};var m map[string]string;if json.Unmarshal(b,&m)!=nil{return ""};return m["version"]}
+func (s *Server) waitAghHealth(timeout time.Duration)bool{c:=s.aghClient();deadline:=time.Now().Add(timeout);for time.Now().Before(deadline){if c.Healthz(context.Background()){return true};time.Sleep(500*time.Millisecond)};return false}
 
-func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
-	var req struct { Enabled bool `json:"enabled"`; URL string `json:"url"` }
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil { writeErr(w, fmt.Errorf("кривой запрос")); return }
-	if req.URL == "" { req.URL = "http://127.0.0.1:8097" }
-	if err := s.store.SetAghSettings(req.Enabled, req.URL, ""); err != nil { writeErr(w, err); return }
-	msg := "выключен"; if req.Enabled { msg = "включён" }
-	s.store.LogEvent("agh", "settings", "сбор DNS-ответов AGH "+msg)
-	// Следующий 45-секундный тик применит новый endpoint.
-	_, url, _ := s.store.AghSettings()
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": req.Enabled, "url": url})
+func (s *Server) getAghStatus(w http.ResponseWriter,r *http.Request){
+ p:=s.aghPaths();enabled,url,auth:=s.store.AghSettings()
+ out:=map[string]any{"installed":agh.Installed(p),"managed":agh.ManagedByMawg(p),"enabled":enabled,"url":url,"authConfigured":auth!="","arch":aghAssetArch()}
+ c:=s.aghClient();healthy:=c.Healthz(r.Context());out["healthy"]=healthy
+ version:=aghMarkerVersion(p)
+ if healthy {if v,e:=c.Version(r.Context());e==nil&&v!=""{version=v};if st,e:=c.Stats(r.Context());e==nil{out["stats"]=st}}
+ out["version"]=version;if agh.Installed(p){out["running"]=healthy}
+ if s.engine!=nil{st:=s.engine.AghStatus();out["learned"]=map[string]any{"groups":st.Groups,"total":st.Total};if st.LastError!=""{out["lastError"]=st.LastError};if st.LastOK!=""{out["lastOk"]=st.LastOK}}
+ writeJSON(w,http.StatusOK,out)
 }
-
-func waitAghHealth(c *sniq.Client, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if c.Healthz(context.Background()) { return true }
-		time.Sleep(300*time.Millisecond)
-	}
-	return false
+func aghAssetArch()string{a,_,e:=agh.DetectArch();if e!=nil{return ""};return agh.AssetArch(a)}
+func (s *Server) getAghReleases(w http.ResponseWriter,r *http.Request){
+ ctx,cancel:=context.WithTimeout(r.Context(),20*time.Second);defer cancel()
+ rel,e:=agh.LatestReleaseFn(ctx);if e!=nil{writeErr(w,e);return};arch,detail,e:=agh.DetectArch();if e!=nil{writeErr(w,e);return}
+ asset,ok:=rel.Asset(arch);out:=map[string]any{"tag":rel.Tag,"arch":arch,"archDetail":detail,"asset":nil,"current":aghMarkerVersion(s.aghPaths())}
+ if ok{out["asset"]=asset;b,_:=os.ReadFile(filepath.Join(s.aghPaths().MarkerDir,".installed-by-mawg"));var m map[string]string;_ = json.Unmarshal(b,&m);out["updateAvailable"]=m["tag"]!=asset.Name}
+ writeJSON(w,http.StatusOK,out)
+}
+func (s *Server) putAghSettings(w http.ResponseWriter,r *http.Request){
+ var req struct{Enabled bool `json:"enabled"`;URL string `json:"url"`;Username string `json:"username"`;Password *string `json:"password"`}
+ if e:=json.NewDecoder(r.Body).Decode(&req);e!=nil{writeErr(w,fmt.Errorf("кривой запрос"));return}
+ _,_,oldAuth:=s.store.AghSettings();auth:=oldAuth
+ if req.Password!=nil { if req.Username==""||*req.Password=="" {auth=""} else {auth=base64.StdEncoding.EncodeToString([]byte(req.Username+":"+*req.Password))} }
+ if req.URL==""{req.URL="http://192.168.1.2:3000/control/querylog?limit=1000"}
+ if e:=s.store.SetAghSettings(req.Enabled,req.URL,auth);e!=nil{writeErr(w,e);return}
+ p:=s.aghPaths()
+ if agh.Installed(p) && (req.Password!=nil || req.URL!="") {if e:=agh.WriteAGHConfig(p,req.URL,auth);e!=nil{writeErr(w,fmt.Errorf("настройки сохранены в MAWG, но конфиг коллектора не записан: %w",e));return};if e:=agh.Service(p,"restart",nil);e!=nil{writeErr(w,fmt.Errorf("конфиг сохранён, но рестарт коллектора не удался: %w",e));return}}
+ msg:="выключен";if req.Enabled{msg="включён"};s.store.LogEvent("agh","settings","сбор DNS-ответов AGH "+msg)
+ writeJSON(w,http.StatusOK,map[string]any{"enabled":req.Enabled,"url":req.URL,"authConfigured":auth!=""})
+}
+func (s *Server) postAghInstall(w http.ResponseWriter,r *http.Request){
+ ctx,cancel:=context.WithTimeout(r.Context(),290*time.Second);defer cancel()
+ rel,e:=agh.LatestReleaseFn(ctx);if e!=nil{writeErr(w,e);return};arch,_,e:=agh.DetectArch();if e!=nil{writeErr(w,e);return};asset,ok:=rel.Asset(arch);if !ok{writeErr(w,fmt.Errorf("в релизе %s нет архива для архитектуры %s",rel.Tag,arch));return}
+ _,url,auth:=s.store.AghSettings();res,e:=agh.Install(ctx,agh.InstallOptions{Paths:s.aghPaths(),Asset:asset,AghURL:url,AghAuth:auth});if e!=nil{writeJSON(w,200,map[string]any{"ok":false,"error":e.Error(),"output":res.Log});return}
+ if !s.waitAghHealth(15*time.Second){writeJSON(w,200,map[string]any{"ok":false,"error":"коллектор не поднялся за 15 секунд; проверьте системный журнал и конфиг"});return}
+ s.sysCache.reset();s.store.LogEvent("agh","install","установлен "+res.Version+" ("+asset.Name+")");writeJSON(w,200,map[string]any{"ok":true,"version":res.Version,"output":res.Log})
+}
+func (s *Server) postAghUpload(w http.ResponseWriter,r *http.Request){
+ if e:=r.ParseMultipartForm(64<<20);e!=nil{writeErr(w,fmt.Errorf("архив не принят: %v",e));return};f,h,e:=r.FormFile("file");if e!=nil{writeErr(w,fmt.Errorf("файл не найден"));return};defer f.Close()
+ data,e:=io.ReadAll(io.LimitReader(f,64<<20));if e!=nil{writeErr(w,e);return};_,url,auth:=s.store.AghSettings()
+ res,e:=agh.Install(r.Context(),agh.InstallOptions{Paths:s.aghPaths(),Archive:data,AghURL:url,AghAuth:auth});if e!=nil{writeJSON(w,200,map[string]any{"ok":false,"error":e.Error(),"output":res.Log});return}
+ if !s.waitAghHealth(15*time.Second){writeJSON(w,200,map[string]any{"ok":false,"error":"коллектор не поднялся за 15 секунд"});return}
+ s.sysCache.reset();s.store.LogEvent("agh","install","установлен из архива "+h.Filename+" ("+res.Version+")");writeJSON(w,200,map[string]any{"ok":true,"version":res.Version,"output":res.Log})
+}
+func (s *Server) postAghPower(w http.ResponseWriter,r *http.Request){
+ var req struct{Action string `json:"action"`};if e:=json.NewDecoder(r.Body).Decode(&req);e!=nil||req.Action==""{writeErr(w,fmt.Errorf("нужно действие start|stop|restart|uninstall"));return}
+ p:=s.aghPaths();if !agh.Installed(p)&&req.Action!="uninstall"{writeErr(w,fmt.Errorf("коллектор AGH не установлен"));return}
+ switch req.Action{case "start","restart":if e:=agh.Service(p,req.Action,nil);e!=nil{writeErr(w,e);return};if !s.waitAghHealth(15*time.Second){writeErr(w,fmt.Errorf("коллектор не поднялся за 15 секунд"));return}
+ case "stop":if e:=agh.Service(p,"stop",nil);e!=nil{writeErr(w,e);return}
+ case "uninstall":if e:=agh.Uninstall(p,nil);e!=nil{writeErr(w,e);return};if s.engine!=nil{s.engine.AghTeardown()}
+ default:writeErr(w,fmt.Errorf("неизвестное действие %q",req.Action));return}
+ s.sysCache.reset();s.store.LogEvent("agh","power","действие "+req.Action);writeJSON(w,200,map[string]any{"ok":true})
 }

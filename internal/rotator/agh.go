@@ -215,7 +215,7 @@ func (w *aghWorker) poll(ctx context.Context) {
 	var targets []target
 	matchers := make(map[string]*sniq.Matcher, len(groups))
 	for _, g := range groups {
-		if cascade.AghSkipGroup(g.Name) {
+		if cascade.SniqSkipGroup(g.Name) {
 			continue
 		}
 		m := sniq.BuildMatcher(g.Rules)

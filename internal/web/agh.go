@@ -16,7 +16,7 @@ import (
 )
 
 func (s *Server) aghPaths() agh.Paths { return agh.PathsFor(s.backend.Name()) }
-func (s *Server) aghClient() *sniq.Client { _,url,token:=s.store.AghSettings(); return sniq.New(url,"") }
+func (s *Server) aghClient() *sniq.Client { _,url,_:=s.store.AghSettings(); return sniq.New(url,"") }
 func aghMarkerVersion(p agh.Paths)string{b,e:=os.ReadFile(filepath.Join(p.MarkerDir,".installed-by-mawg"));if e!=nil{return ""};var m map[string]string;if json.Unmarshal(b,&m)!=nil{return ""};return m["version"]}
 func (s *Server) waitAghHealth(timeout time.Duration)bool{c:=s.aghClient();deadline:=time.Now().Add(timeout);for time.Now().Before(deadline){if c.Healthz(context.Background()){return true};time.Sleep(500*time.Millisecond)};return false}
 
@@ -53,14 +53,14 @@ func (s *Server) putAghSettings(w http.ResponseWriter,r *http.Request){
 func (s *Server) postAghInstall(w http.ResponseWriter,r *http.Request){
  ctx,cancel:=context.WithTimeout(r.Context(),290*time.Second);defer cancel()
  rel,e:=agh.LatestReleaseFn(ctx);if e!=nil{writeErr(w,e);return};arch,_,e:=agh.DetectArch();if e!=nil{writeErr(w,e);return};asset,ok:=rel.Asset(arch);if !ok{writeErr(w,fmt.Errorf("в релизе %s нет архива для архитектуры %s",rel.Tag,arch));return}
- _,url,auth:=s.store.AghSettings();res,e:=agh.Install(ctx,agh.InstallOptions{Paths:s.aghPaths(),Asset:asset,AghURL:url,AghAuth:auth});if e!=nil{writeJSON(w,200,map[string]any{"ok":false,"error":e.Error(),"output":res.Log});return}
+ _,_,auth:=s.store.AghSettings();sourceURL:=s.store.AghSourceURL();res,e:=agh.Install(ctx,agh.InstallOptions{Paths:s.aghPaths(),Asset:asset,AghURL:sourceURL,AghAuth:auth});if e!=nil{writeJSON(w,200,map[string]any{"ok":false,"error":e.Error(),"output":res.Log});return}
  if !s.waitAghHealth(15*time.Second){writeJSON(w,200,map[string]any{"ok":false,"error":"коллектор не поднялся за 15 секунд; проверьте системный журнал и конфиг"});return}
  s.sysCache.reset();s.store.LogEvent("agh","install","установлен "+res.Version+" ("+asset.Name+")");writeJSON(w,200,map[string]any{"ok":true,"version":res.Version,"output":res.Log})
 }
 func (s *Server) postAghUpload(w http.ResponseWriter,r *http.Request){
  if e:=r.ParseMultipartForm(64<<20);e!=nil{writeErr(w,fmt.Errorf("архив не принят: %v",e));return};f,h,e:=r.FormFile("file");if e!=nil{writeErr(w,fmt.Errorf("файл не найден"));return};defer f.Close()
- data,e:=io.ReadAll(io.LimitReader(f,64<<20));if e!=nil{writeErr(w,e);return};_,url,auth:=s.store.AghSettings()
- res,e:=agh.Install(r.Context(),agh.InstallOptions{Paths:s.aghPaths(),Archive:data,AghURL:url,AghAuth:auth});if e!=nil{writeJSON(w,200,map[string]any{"ok":false,"error":e.Error(),"output":res.Log});return}
+ data,e:=io.ReadAll(io.LimitReader(f,64<<20));if e!=nil{writeErr(w,e);return};_,_,auth:=s.store.AghSettings();sourceURL:=s.store.AghSourceURL()
+ res,e:=agh.Install(r.Context(),agh.InstallOptions{Paths:s.aghPaths(),Archive:data,AghURL:sourceURL,AghAuth:auth});if e!=nil{writeJSON(w,200,map[string]any{"ok":false,"error":e.Error(),"output":res.Log});return}
  if !s.waitAghHealth(15*time.Second){writeJSON(w,200,map[string]any{"ok":false,"error":"коллектор не поднялся за 15 секунд"});return}
  s.sysCache.reset();s.store.LogEvent("agh","install","установлен из архива "+h.Filename+" ("+res.Version+")");writeJSON(w,200,map[string]any{"ok":true,"version":res.Version,"output":res.Log})
 }

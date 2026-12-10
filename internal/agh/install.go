@@ -14,6 +14,8 @@ import (
  "path/filepath"
  "strings"
  "time"
+
+ "mawg/internal/platform"
 )
 
 type Paths struct { Bin,Conf,ConfDir,InitScript,InitDisabled,PIDFile,StateFile,MarkerDir string; OpenWrt bool }

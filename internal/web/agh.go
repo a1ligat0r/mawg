@@ -37,7 +37,7 @@ func (s *Server) getAghReleases(w http.ResponseWriter,r *http.Request){
  ctx,cancel:=context.WithTimeout(r.Context(),20*time.Second);defer cancel()
  rel,e:=agh.LatestReleaseFn(ctx);if e!=nil{writeErr(w,e);return};arch,detail,e:=agh.DetectArch();if e!=nil{writeErr(w,e);return}
  asset,ok:=rel.Asset(arch);out:=map[string]any{"tag":rel.Tag,"arch":arch,"archDetail":detail,"asset":nil,"current":aghMarkerVersion(s.aghPaths())}
- if ok{out["asset"]=asset;b,_:=os.ReadFile(filepath.Join(s.aghPaths().MarkerDir,".installed-by-mawg"));var m map[string]string;_ = json.Unmarshal(b,&m);out["updateAvailable"]=m["tag"]!=asset.Name}
+ if ok{out["asset"]=asset;b,_:=os.ReadFile(filepath.Join(s.aghPaths().MarkerDir,".installed-by-mawg"));var m map[string]string;_ = json.Unmarshal(b,&m);out["updateAvailable"]=agh.Installed(s.aghPaths()) && m["tag"]!=asset.Name}
  writeJSON(w,http.StatusOK,out)
 }
 func (s *Server) putAghSettings(w http.ResponseWriter,r *http.Request){

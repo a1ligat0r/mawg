@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { UiBadge, UiButton, UiHint, UiInput, UiSwitch } from '../../components/ui'
+import { UiBadge, UiButton, UiHint, UiInput } from '../../components/ui'
 import { api } from '../../api/client'
 import { useConfirm } from '../../stores/confirm'
 import { useToast } from '../../stores/toast'
@@ -148,7 +148,7 @@ async function upload(e: Event): Promise<void> {
       <UiButton v-if="release?.updateAvailable" :busy="busy === 'github'" @click="install('github')">Обновить</UiButton>
       <UiButton v-if="status?.managed" variant="danger" :busy="busy === 'uninstall'" @click="request('uninstall')">Удалить</UiButton>
     </div>
-    <UiSwitch :model-value="enabled" :busy="saving" label="добавлять совпавшие адреса в группы MagiTrickle" @update:model-value="toggle" />
+    <label class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
     <div class="access">
       <UiInput v-model="aghURL" label="URL журнала AdGuard Home" mono placeholder="http://192.168.1.2:3000/control/querylog?limit=1000" class="access-url" />
       <UiInput v-model="username" label="Логин AGH" placeholder="пользователь AdGuard Home" class="access-auth" />
@@ -172,7 +172,7 @@ async function upload(e: Event): Promise<void> {
 .aghrow{padding:8px 0 4px;border-bottom:1px dashed var(--border)}
 .coreline{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .coreerr{color:var(--warn);font-size:12px;margin-top:4px;word-break:break-word}
-.hint{font-size:12px;color:var(--dim);margin:5px 0 10px}
+.hint{font-size:12px;color:var(--dim);margin:5px 0 10px}\n.toggle{display:flex;align-items:center;gap:7px;margin-top:8px;font-size:12px}
 .access{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin-top:8px}
 .access-url{flex:1 1 320px}.access-auth{flex:1 1 160px}
 </style>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { UiBadge, UiButton, UiHelp, UiHint, UiInput, UiSwitch } from '../../components/ui'
+import { UiBadge, UiButton, UiHint, UiInput, UiSwitch } from '../../components/ui'
 import { api } from '../../api/client'
 import { useConfirm } from '../../stores/confirm'
 import { useToast } from '../../stores/toast'

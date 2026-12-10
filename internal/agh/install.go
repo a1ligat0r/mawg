@@ -25,7 +25,7 @@ const marker=".installed-by-mawg"
 func Installed(p Paths)bool{ st,e:=os.Stat(p.Bin);return e==nil&&st.Mode().IsRegular() }
 func ManagedByMawg(p Paths)bool{ b,e:=os.ReadFile(filepath.Join(p.MarkerDir,marker));return e==nil&&len(b)>0 }
 type RunFn func(string,...string)([]byte,error)
-var runCmd RunFn=func(bin string,args ...string)([]byte,error){ c:=exec.Command(bin,args...); c.Env=os.Environ(); return c.CombinedOutput() }
+var runCmd RunFn=func(bin string,args ...string)([]byte,error){ out,err:=platform.RunBoundedOutput(exec.Command(bin,args...),20*time.Second); return []byte(out),err }
 type FetchFn func(context.Context,string,string)(int64,error)
 var fetchTo FetchFn=func(ctx context.Context,u,d string)(int64,error){ req,e:=http.NewRequestWithContext(ctx,"GET",u,nil);if e!=nil{return 0,e}; resp,e:=(&http.Client{Timeout:90*time.Second}).Do(req);if e!=nil{return 0,e};defer resp.Body.Close();if resp.StatusCode!=200{return 0,fmt.Errorf("скачивание HTTP %d",resp.StatusCode)};f,e:=os.Create(d);if e!=nil{return 0,e};n,e:=io.Copy(f,io.LimitReader(resp.Body,64<<20));ce:=f.Close();if e!=nil{return n,e};return n,ce}
 type payload struct{ bin,keen,openwrt []byte }

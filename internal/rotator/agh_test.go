@@ -81,7 +81,7 @@ func newTestAghWorker(t *testing.T, aghURL, mtURL string) (*aghWorker, *store.St
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetAghSettings(true, aghURL, ""); err != nil {
+	if err := st.SetAghSettings(true, aghURL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
 		t.Fatal(err)
 	}
 	mtClient := magitrickle.New(mtURL)
@@ -136,7 +136,7 @@ func TestAghWorkerLearnsAndSyncs(t *testing.T) {
 	}
 
 	// выключение - демонтаж
-	if err := st.SetAghSettings(false, aghURL, ""); err != nil {
+	if err := st.SetAghSettings(false, aghURL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
 		t.Fatal(err)
 	}
 	w.tick(ctx)
@@ -217,7 +217,7 @@ func TestAghWorkerSickSupervision(t *testing.T) {
 		t.Fatalf("бюджет превышен: %d", n)
 	}
 	// выключенная интеграция не рестартует
-	if err := w.store.SetAghSettings(false, dead.URL, ""); err != nil {
+	if err := w.store.SetAghSettings(false, dead.URL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
 		t.Fatal(err)
 	}
 	before := atomic.LoadInt32(&restarts)
@@ -239,7 +239,7 @@ func TestAghWorkerStartsDisabledAndDemounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetAghSettings(false, aghURL, ""); err != nil {
+	if err := st.SetAghSettings(false, aghURL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
 		t.Fatal(err)
 	}
 	mtClient := magitrickle.New(mtURL)
@@ -286,7 +286,7 @@ func TestAghWorkerURLChangeResets(t *testing.T) {
 	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
 	w.mu.Unlock()
 	// смена адреса - курсор сброшен, выученное пересобрано с нуля (пусто)
-	if err := st.SetAghSettings(true, agh2.URL, ""); err != nil {
+	if err := st.SetAghSettings(true, agh2.URL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
 		t.Fatal(err)
 	}
 	w.tick(ctx)

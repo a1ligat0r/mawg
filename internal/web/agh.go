@@ -22,7 +22,8 @@ func (s *Server) waitAghHealth(timeout time.Duration)bool{c:=s.aghClient();deadl
 
 func (s *Server) getAghStatus(w http.ResponseWriter,r *http.Request){
  p:=s.aghPaths();enabled,collectorURL,auth:=s.store.AghSettings(); sourceURL:=s.store.AghSourceURL()
- out:=map[string]any{"installed":agh.Installed(p),"managed":agh.ManagedByMawg(p),"enabled":enabled,"url":collectorURL,"aghUrl":sourceURL,"authConfigured":auth!="","arch":aghAssetArch()}
+ authUsername:="";if raw,e:=base64.StdEncoding.DecodeString(auth);e==nil{if i:=strings.IndexByte(string(raw),':');i>=0{authUsername=string(raw[:i])}}
+ out:=map[string]any{"installed":agh.Installed(p),"managed":agh.ManagedByMawg(p),"enabled":enabled,"url":collectorURL,"aghUrl":sourceURL,"authConfigured":auth!="","authUsername":authUsername,"arch":aghAssetArch()}
  c:=s.aghClient();healthy:=c.Healthz(r.Context());out["healthy"]=healthy
  version:=aghMarkerVersion(p)
  if healthy {if v,e:=c.Version(r.Context());e==nil&&v!=""{version=v};if st,e:=c.Stats(r.Context());e==nil{out["stats"]=st}}
@@ -42,7 +43,7 @@ func (s *Server) putAghSettings(w http.ResponseWriter,r *http.Request){
  var req struct{Enabled bool `json:"enabled"`;CollectorURL string `json:"collectorUrl"`;AGHURL string `json:"aghUrl"`;Username string `json:"username"`;Password *string `json:"password"`}
  if e:=json.NewDecoder(r.Body).Decode(&req);e!=nil{writeErr(w,fmt.Errorf("кривой запрос"));return}
  _,_,oldAuth:=s.store.AghSettings();auth:=oldAuth
- if req.Password!=nil { if req.Username==""||*req.Password=="" {auth=""} else {auth=base64.StdEncoding.EncodeToString([]byte(req.Username+":"+*req.Password))} }
+ if req.Password!=nil { if *req.Password=="" {auth=""} else {user:=req.Username;if user==""&&oldAuth!=""{if raw,e:=base64.StdEncoding.DecodeString(oldAuth);e==nil{if i:=strings.IndexByte(string(raw),':');i>=0{user=string(raw[:i])}}};if user==""{writeErr(w,fmt.Errorf("укажите логин AdGuard Home"));return};auth=base64.StdEncoding.EncodeToString([]byte(user+":"+*req.Password))} }
  if req.CollectorURL==""{req.CollectorURL="http://127.0.0.1:8097"};if req.AGHURL==""{req.AGHURL="http://192.168.1.2:3000/control/querylog?limit=1000"}
  if e:=s.store.SetAghSettings(req.Enabled,req.CollectorURL,req.AGHURL,auth);e!=nil{writeErr(w,e);return}
  p:=s.aghPaths()

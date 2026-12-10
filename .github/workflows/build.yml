@@ -11,6 +11,8 @@ on:
     branches:
       - main
   push:
+    branches:
+      - feature/agh-dns-source
     tags:
       - v[0-9]+*
 

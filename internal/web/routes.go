@@ -104,6 +104,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/sniq/install", s.postSniqInstall)
 	mux.HandleFunc("POST /api/v1/sniq/upload", s.postSniqUpload)
 	mux.HandleFunc("POST /api/v1/sniq/power", s.postSniqPower)
+	mux.HandleFunc("GET /api/v1/agh/status", s.getAghStatus)
+	mux.HandleFunc("POST /api/v1/agh/settings", s.putAghSettings)
 	mux.HandleFunc("GET /api/v1/system/engines", s.getEnginesDiag)
 	mux.HandleFunc("GET /api/v1/system/diagnostics", s.getDiagnostics)
 

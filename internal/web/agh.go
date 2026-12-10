@@ -16,13 +16,13 @@ import (
 )
 
 func (s *Server) aghPaths() agh.Paths { return agh.PathsFor(s.backend.Name()) }
-func (s *Server) aghClient() *sniq.Client { _,url,token:=s.store.AghSettings(); return sniq.New(url,token) }
+func (s *Server) aghClient() *sniq.Client { _,url,token:=s.store.AghSettings(); return sniq.New(url,"") }
 func aghMarkerVersion(p agh.Paths)string{b,e:=os.ReadFile(filepath.Join(p.MarkerDir,".installed-by-mawg"));if e!=nil{return ""};var m map[string]string;if json.Unmarshal(b,&m)!=nil{return ""};return m["version"]}
 func (s *Server) waitAghHealth(timeout time.Duration)bool{c:=s.aghClient();deadline:=time.Now().Add(timeout);for time.Now().Before(deadline){if c.Healthz(context.Background()){return true};time.Sleep(500*time.Millisecond)};return false}
 
 func (s *Server) getAghStatus(w http.ResponseWriter,r *http.Request){
- p:=s.aghPaths();enabled,url,auth:=s.store.AghSettings()
- out:=map[string]any{"installed":agh.Installed(p),"managed":agh.ManagedByMawg(p),"enabled":enabled,"url":url,"authConfigured":auth!="","arch":aghAssetArch()}
+ p:=s.aghPaths();enabled,collectorURL,auth:=s.store.AghSettings(); sourceURL:=s.store.AghSourceURL()
+ out:=map[string]any{"installed":agh.Installed(p),"managed":agh.ManagedByMawg(p),"enabled":enabled,"url":collectorURL,"aghUrl":sourceURL,"authConfigured":auth!="","arch":aghAssetArch()}
  c:=s.aghClient();healthy:=c.Healthz(r.Context());out["healthy"]=healthy
  version:=aghMarkerVersion(p)
  if healthy {if v,e:=c.Version(r.Context());e==nil&&v!=""{version=v};if st,e:=c.Stats(r.Context());e==nil{out["stats"]=st}}
@@ -39,16 +39,16 @@ func (s *Server) getAghReleases(w http.ResponseWriter,r *http.Request){
  writeJSON(w,http.StatusOK,out)
 }
 func (s *Server) putAghSettings(w http.ResponseWriter,r *http.Request){
- var req struct{Enabled bool `json:"enabled"`;URL string `json:"url"`;Username string `json:"username"`;Password *string `json:"password"`}
+ var req struct{Enabled bool `json:"enabled"`;CollectorURL string `json:"collectorUrl"`;AGHURL string `json:"aghUrl"`;Username string `json:"username"`;Password *string `json:"password"`}
  if e:=json.NewDecoder(r.Body).Decode(&req);e!=nil{writeErr(w,fmt.Errorf("кривой запрос"));return}
  _,_,oldAuth:=s.store.AghSettings();auth:=oldAuth
  if req.Password!=nil { if req.Username==""||*req.Password=="" {auth=""} else {auth=base64.StdEncoding.EncodeToString([]byte(req.Username+":"+*req.Password))} }
- if req.URL==""{req.URL="http://192.168.1.2:3000/control/querylog?limit=1000"}
- if e:=s.store.SetAghSettings(req.Enabled,req.URL,auth);e!=nil{writeErr(w,e);return}
+ if req.CollectorURL==""{req.CollectorURL="http://127.0.0.1:8097"};if req.AGHURL==""{req.AGHURL="http://192.168.1.2:3000/control/querylog?limit=1000"}
+ if e:=s.store.SetAghSettings(req.Enabled,req.CollectorURL,req.AGHURL,auth);e!=nil{writeErr(w,e);return}
  p:=s.aghPaths()
- if agh.Installed(p) && (req.Password!=nil || req.URL!="") {if e:=agh.WriteAGHConfig(p,req.URL,auth);e!=nil{writeErr(w,fmt.Errorf("настройки сохранены в MAWG, но конфиг коллектора не записан: %w",e));return};if e:=agh.Service(p,"restart",nil);e!=nil{writeErr(w,fmt.Errorf("конфиг сохранён, но рестарт коллектора не удался: %w",e));return}}
+ if agh.Installed(p) && (req.Password!=nil || req.AGHURL!="" || req.CollectorURL!="") {if e:=agh.WriteAGHConfig(p,req.AGHURL,auth);e!=nil{writeErr(w,fmt.Errorf("настройки сохранены в MAWG, но конфиг коллектора не записан: %w",e));return};if e:=agh.Service(p,"restart",nil);e!=nil{writeErr(w,fmt.Errorf("конфиг сохранён, но рестарт коллектора не удался: %w",e));return}}
  msg:="выключен";if req.Enabled{msg="включён"};s.store.LogEvent("agh","settings","сбор DNS-ответов AGH "+msg)
- writeJSON(w,http.StatusOK,map[string]any{"enabled":req.Enabled,"url":req.URL,"authConfigured":auth!=""})
+ writeJSON(w,http.StatusOK,map[string]any{"enabled":req.Enabled,"url":req.CollectorURL,"aghUrl":req.AGHURL,"authConfigured":auth!=""})
 }
 func (s *Server) postAghInstall(w http.ResponseWriter,r *http.Request){
  ctx,cancel:=context.WithTimeout(r.Context(),290*time.Second);defer cancel()

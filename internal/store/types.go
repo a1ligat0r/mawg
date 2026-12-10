@@ -578,6 +578,10 @@ type Settings struct {
 	SniqEnabled bool   `json:"sniqEnabled,omitempty"`
 	SniqURL     string `json:"sniqUrl,omitempty"`
 	SniqToken   string `json:"sniqToken,omitempty"`
+	// Agh* - независимый источник DNS-ответов AdGuard Home.
+	AghEnabled bool   `json:"aghEnabled,omitempty"`
+	AghURL     string `json:"aghUrl,omitempty"`
+	AghToken   string `json:"aghToken,omitempty"`
 }
 
 // DnsHost - запись своего списка локальных имён (Settings.DnsHosts).
@@ -677,6 +681,9 @@ func (s Settings) WithDefaults() Settings {
 	}
 	if out.SniqURL == "" {
 		out.SniqURL = "http://127.0.0.1:8096"
+	}
+	if out.AghURL == "" {
+		out.AghURL = "http://127.0.0.1:8097"
 	}
 	return out
 }

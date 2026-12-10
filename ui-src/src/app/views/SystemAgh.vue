@@ -40,7 +40,7 @@ async function loadRelease(): Promise<void> {
 onMounted(() => { void refresh(); void loadRelease() })
 watch(installed, v => { if (v) void loadRelease() })
 
-async function save(passwordValue: string | null = null): Promise<void> {
+async function save(passwordValue: string | null = null): Promise<boolean> {
   if (saving.value) return
   saving.value = true
   try {
@@ -51,7 +51,8 @@ async function save(passwordValue: string | null = null): Promise<void> {
     password.value = ''
     await refresh()
     push('Настройки AGH сохранены; конфигурация коллектора обновлена')
-  } catch (e) { push(e instanceof Error ? e.message : 'Ошибка сохранения AGH', true) }
+    return true
+  } catch (e) { push(e instanceof Error ? e.message : 'Ошибка сохранения AGH', true); return false }
   finally { saving.value = false }
 }
 async function toggle(v: boolean): Promise<void> {
@@ -88,6 +89,7 @@ async function install(source: 'github' | 'archive'): Promise<void> {
     okLabel: 'Продолжить',
   })
   if (!ok) return
+  if (!await save(password.value || null)) return
   busy.value = source
   try {
     const r = await api<{ok?: boolean; error?: string; version?: string}>( 'POST', '/agh/install', {})
@@ -103,6 +105,7 @@ async function upload(e: Event): Promise<void> {
   if (!file) return
   const ok = await confirm({ title: 'Установить из архива?', text: file.name + ' будет установлен как системная служба AGH.', okLabel: 'Установить' })
   if (!ok) return
+  if (!await save(password.value || null)) return
   busy.value = 'archive'
   try {
     const form = new FormData(); form.append('file', file, file.name)

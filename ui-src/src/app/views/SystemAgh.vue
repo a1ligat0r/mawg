@@ -7,7 +7,7 @@ import { useToast } from '../../stores/toast'
 
 type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean
-  url: string; aghUrl: string; authConfigured?: boolean; arch?: string; version?: string
+  url: string; aghUrl: string; authConfigured?: boolean; authUsername?: string; arch?: string; version?: string
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string
 }
 type Release = { tag?: string; updateAvailable?: boolean; asset?: { name: string } | null }
@@ -30,6 +30,7 @@ async function refresh(): Promise<void> {
     status.value = await api<Status>('GET', '/agh/status')
     collectorURL.value = status.value.url || collectorURL.value
     aghURL.value = status.value.aghUrl || aghURL.value
+    username.value = status.value.authUsername || username.value
     enabled.value = status.value.enabled
   } catch (e) { push(e instanceof Error ? e.message : 'Не удалось прочитать статус AGH', true) }
 }

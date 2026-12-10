@@ -41,6 +41,7 @@ func Install(ctx context.Context,o InstallOptions)(InstallResult,error){
  data:=o.Archive
  if len(data)==0 { f:=o.Fetch;if f==nil{f=fetchTo};tmp,e:=os.CreateTemp("","agh-release-*.tar.gz");if e!=nil{return res,e};name:=tmp.Name();tmp.Close();defer os.Remove(name);n,e:=f(ctx,o.Asset.URL,name);if e!=nil{return res,e};if n<10000||n>64<<20{return res,fmt.Errorf("некорректный размер архива: %d",n)};data,e=os.ReadFile(name);if e!=nil{return res,e} }
  p,e:=unpack(data);if e!=nil{return res,e}
+ if o.OpenWrt && len(p.openwrt)==0{return res,fmt.Errorf("в архиве нет OpenWrt init script")};if !o.OpenWrt && len(p.keen)==0{return res,fmt.Errorf("в архиве нет Keenetic init script")}
  tmp,e:=os.MkdirTemp("","agh-install-");if e!=nil{return res,e};defer os.RemoveAll(tmp)
  test:=filepath.Join(tmp,"agh-for-mawg");if e=os.WriteFile(test,p.bin,0755);e!=nil{return res,e}
  out,e:=o.run(test,"-V");if e!=nil{return res,fmt.Errorf("тест-запуск не удался: %v: %s",e,strings.TrimSpace(string(out)))};res.Version=strings.TrimSpace(string(out))

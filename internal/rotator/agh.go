@@ -20,9 +20,9 @@ import (
 
 const (
 	aghInterval    = 30 * time.Second
-	sniqSickTicks   = 3 // тиков подряд без healthz до рестарта надзора
-	sniqRestartCap  = 6 // рестартов за скользящий час
-	sniqRestartHour = time.Hour
+	aghSickTicks   = 3 // тиков подряд без healthz до рестарта надзора
+	aghRestartCap  = 6 // рестартов за скользящий час
+	aghRestartHour = time.Hour
 	// aghSyncMinInterval - фактические записи в MT не чаще: новые адреса
 	// сыплются постоянно, а каждый PUT пересобирает цепочки группы в форке
 	// (шум в iptables на ровном месте). Изменившееся состояние ждёт следующего
@@ -163,7 +163,7 @@ func (w *aghWorker) tick(ctx context.Context) {
 // (пользовательский «стоп» из карточки не воюем), установленном бинаре и
 // в рамках бюджета; иначе просто ждём.
 func (w *aghWorker) supervise(ctx context.Context, fails int) {
-	if fails < sniqSickTicks || !w.enabled {
+	if fails < aghSickTicks || !w.enabled {
 		return
 	}
 	if w.Restart == nil || w.BinPresent == nil || !w.BinPresent() {
@@ -173,12 +173,12 @@ func (w *aghWorker) supervise(ctx context.Context, fails int) {
 	now := w.now()
 	keep := w.restarts[:0]
 	for _, t := range w.restarts {
-		if now.Sub(t) < sniqRestartHour {
+		if now.Sub(t) < aghRestartHour {
 			keep = append(keep, t)
 		}
 	}
 	w.restarts = keep
-	if len(w.restarts) >= sniqRestartCap {
+	if len(w.restarts) >= aghRestartCap {
 		w.mu.Unlock()
 		return
 	}

@@ -41,7 +41,7 @@ onMounted(() => { void refresh(); void loadRelease() })
 watch(installed, v => { if (v) void loadRelease() })
 
 async function save(passwordValue: string | null = null): Promise<boolean> {
-  if (saving.value) return
+  if (saving.value) return false
   saving.value = true
   try {
     await api('POST', '/agh/settings', {

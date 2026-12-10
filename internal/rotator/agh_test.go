@@ -89,7 +89,7 @@ func newTestAghWorker(t *testing.T, aghURL, mtURL string) (*aghWorker, *store.St
 	return newAghWorker(st, mtClient, casc), st
 }
 
-func managedRules(g magitrickle.Group) []string {
+func aghManagedRules(g magitrickle.Group) []string {
 	var out []string
 	for _, r := range g.Rules {
 		if r.Name == "agh" && r.Type == "subnet" {
@@ -110,11 +110,11 @@ func TestAghWorkerLearnsAndSyncs(t *testing.T) {
 	if len(snap["g1"]) != 1 || snap["g1"][0] != "1.2.3.4/32" {
 		t.Fatalf("выучено: %v", snap)
 	}
-	if got := managedRules((*state)[0]); len(got) != 1 || got[0] != "1.2.3.4/32" {
+	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "1.2.3.4/32" {
 		t.Fatalf("managed в MT: %v", got)
 	}
 	// other.net не матчится - второго адреса быть не должно
-	if got := managedRules((*state)[0]); len(got) != 1 {
+	if got := aghManagedRules((*state)[0]); len(got) != 1 {
 		t.Fatalf("лишний адрес: %v", got)
 	}
 	stops := atomic.LoadInt32(puts)
@@ -128,7 +128,7 @@ func TestAghWorkerLearnsAndSyncs(t *testing.T) {
 
 	// второй тик: other.net появился в дельте, но не в правилах группы - без записи
 	w.tick(ctx)
-	if got := managedRules((*state)[0]); len(got) != 1 {
+	if got := aghManagedRules((*state)[0]); len(got) != 1 {
 		t.Fatalf("после второго тика: %v", got)
 	}
 	if atomic.LoadInt32(puts) != 1 {
@@ -140,7 +140,7 @@ func TestAghWorkerLearnsAndSyncs(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.tick(ctx)
-	if got := managedRules((*state)[0]); len(got) != 0 {
+	if got := aghManagedRules((*state)[0]); len(got) != 0 {
 		t.Fatalf("демонтаж: %v", got)
 	}
 	if w.status().Enabled {
@@ -157,7 +157,7 @@ func TestAghWorkerRuleDisabledDropsAddress(t *testing.T) {
 	ctx := context.Background()
 
 	w.tick(ctx)
-	if got := managedRules((*state)[0]); len(got) != 1 || got[0] != "1.2.3.4/32" {
+	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "1.2.3.4/32" {
 		t.Fatalf("выучено и записано: %v", got)
 	}
 
@@ -172,7 +172,7 @@ func TestAghWorkerRuleDisabledDropsAddress(t *testing.T) {
 
 	w.tick(ctx)
 
-	if got := managedRules((*state)[0]); len(got) != 0 {
+	if got := aghManagedRules((*state)[0]); len(got) != 0 {
 		t.Fatalf("выключенное правило: адреса должны сняться, остались %v", got)
 	}
 	if snap := w.learned.Snapshot(); len(snap["g1"]) != 0 {
@@ -246,12 +246,12 @@ func TestAghWorkerStartsDisabledAndDemounts(t *testing.T) {
 	w := newAghWorker(st, mtClient, cascade.New(st, mtClient))
 
 	w.tick(context.Background())
-	if got := managedRules((*state)[0]); len(got) != 0 {
+	if got := aghManagedRules((*state)[0]); len(got) != 0 {
 		t.Fatalf("старт при выключенной интеграции должен дотянуть демонтаж: %v", got)
 	}
 	// повторные тики не дёргают демонтаж зря
 	w.tick(context.Background())
-	if got := managedRules((*state)[0]); len(got) != 0 {
+	if got := aghManagedRules((*state)[0]); len(got) != 0 {
 		t.Fatalf("демонтаж не должен возвращаться: %v", got)
 	}
 }
@@ -277,7 +277,7 @@ func TestAghWorkerURLChangeResets(t *testing.T) {
 	w, st := newTestAghWorker(t, aghURL, mtURL)
 	ctx := context.Background()
 	w.tick(ctx)
-	if len(managedRules((*state)[0])) != 1 {
+	if len(aghManagedRules((*state)[0])) != 1 {
 		t.Fatal("научился")
 	}
 	// окно антиспама: переводим часы за 2 минуты
@@ -294,7 +294,7 @@ func TestAghWorkerURLChangeResets(t *testing.T) {
 	if len(snap["g1"]) != 0 {
 		t.Fatalf("после смены адреса: %v", snap)
 	}
-	if len(managedRules((*state)[0])) != 0 {
+	if len(aghManagedRules((*state)[0])) != 0 {
 		t.Fatal("managed-правила сняты после пересборки")
 	}
 }

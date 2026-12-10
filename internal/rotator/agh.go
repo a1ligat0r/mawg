@@ -71,9 +71,9 @@ func newAghWorker(st *store.Store, mt *magitrickle.Client, casc *cascade.Manager
 		skippedSeen: map[string]bool{},
 		now:         time.Now,
 	}
-	enabled, url, token := st.AghSettings()
+	enabled, url, _ := st.AghSettings()
 	w.enabled = enabled
-	w.client = sniq.New(url, token)
+	w.client = sniq.New(url, "")
 	return w
 }
 
@@ -117,11 +117,11 @@ func (w *aghWorker) status() AghStatus {
 }
 
 func (w *aghWorker) tick(ctx context.Context) {
-	enabled, url, token := w.store.AghSettings()
+	enabled, url, _ := w.store.AghSettings()
 	w.mu.Lock()
-	if url != w.client.BaseURL || token != w.client.Token {
+	if url != w.client.BaseURL {
 		// адрес/токен сменились - курсор и выученное недействительны
-		w.client = sniq.New(url, token)
+		w.client = sniq.New(url, "")
 		w.haveCursor = false
 		w.learned.Reset()
 	}

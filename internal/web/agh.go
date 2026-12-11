@@ -21,10 +21,39 @@ func (s *Server) aghClient() *sniq.Client { _,url,_:=s.store.AghSettings(); retu
 func aghMarkerVersion(p agh.Paths)string{b,e:=os.ReadFile(filepath.Join(p.MarkerDir,".installed-by-mawg"));if e!=nil{return ""};var m map[string]string;if json.Unmarshal(b,&m)!=nil{return ""};return m["version"]}
 func (s *Server) waitAghHealth(timeout time.Duration)bool{c:=s.aghClient();deadline:=time.Now().Add(timeout);for time.Now().Before(deadline){if c.Healthz(context.Background()){return true};time.Sleep(500*time.Millisecond)};return false}
 
+// probeAdGuardHome checks the upstream AdGuard Home API separately from the local collector.
+func (s *Server) probeAdGuardHome(ctx context.Context) (string, string) {
+ _, _, auth := s.store.AghSettings()
+ baseURL := strings.TrimRight(strings.TrimSpace(s.store.AghSourceURL()), "/")
+ req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/control/status", nil)
+ if err != nil { return "disconnected", "Некорректный адрес AdGuard Home" }
+ if auth != "" {
+  raw, decodeErr := base64.StdEncoding.DecodeString(auth)
+  if decodeErr != nil { return "error", "Не удалось прочитать сохранённые данные авторизации" }
+  req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(raw))
+ }
+ client := &http.Client{Timeout: 5*time.Second}
+ resp, err := client.Do(req)
+ if err != nil { return "disconnected", "Не удалось связаться с AdGuard Home: "+err.Error() }
+ defer resp.Body.Close()
+ _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+ switch resp.StatusCode {
+ case http.StatusOK:
+  return "connected", ""
+ case http.StatusUnauthorized, http.StatusForbidden:
+  return "error", "Неверные логин/пароль AdGuard Home (HTTP "+fmt.Sprint(resp.StatusCode)+")"
+ default:
+  return "error", "AdGuard Home ответил HTTP "+fmt.Sprint(resp.StatusCode)
+ }
+}
+
 func (s *Server) getAghStatus(w http.ResponseWriter,r *http.Request){
  p:=s.aghPaths();enabled,collectorURL,auth:=s.store.AghSettings(); sourceURL:=s.store.AghSourceURL()
  authUsername:="";if raw,e:=base64.StdEncoding.DecodeString(auth);e==nil{if i:=strings.IndexByte(string(raw),':');i>=0{authUsername=string(raw[:i])}}
  out:=map[string]any{"installed":agh.Installed(p),"managed":agh.ManagedByMawg(p),"enabled":enabled,"url":collectorURL,"aghUrl":sourceURL,"authConfigured":auth!="","authUsername":authUsername,"arch":aghAssetArch()}
+ connection, connectionError := s.probeAdGuardHome(r.Context())
+ out["aghConnection"] = connection
+ if connectionError != "" { out["aghConnectionError"] = connectionError }
  c:=s.aghClient();healthy:=c.Healthz(r.Context());out["healthy"]=healthy
  version:=aghMarkerVersion(p)
  if healthy {if v,e:=c.Version(r.Context());e==nil&&v!=""{version=v};if st,e:=c.Stats(r.Context());e==nil{out["stats"]=st}}

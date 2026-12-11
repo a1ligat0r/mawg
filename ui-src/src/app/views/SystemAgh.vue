@@ -9,7 +9,7 @@ const props = defineProps<{ busyId: string; runInstall: (payload: { id: string }
 
 type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean; manuallyStopped?: boolean
-  url: string; aghUrl: string; authConfigured?: boolean; aghConnection?: "connected" | "disconnected" | "error"; aghConnectionError?: string; stats?: { table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
+  url: string; aghUrl: string; authConfigured?: boolean; aghConnection?: "connected" | "disconnected" | "error"; aghConnectionError?: string; stats?: { pollAttempts?: number; pollOK?: number; pollEntries?: number; aQuestions?: number; aAnswers?: number; acceptedObservations?: number; pollError?: string; table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string
 }
 type Release = { tag?: string; updateAvailable?: boolean; asset?: { name: string } | null }
@@ -149,6 +149,9 @@ async function upload(e: Event): Promise<void> {
       <UiBadge v-if="release?.updateAvailable" text="доступно обновление" variant="info" />
     </div>
     <p class="hint">Коллектор читает журнал AdGuard Home и передаёт MAWG реальные DNS A-ответы. Настройки DNS клиентов и upstream AGH не меняются. SNIQ остаётся независимым источником.</p>
+    <p v-if="status?.stats?.pollAttempts !== undefined" class="pollhint" :class="{ pollerr: !!status.stats.pollError }">
+      Опрос журнала: {{ status.stats.pollOK || 0 }}/{{ status.stats.pollAttempts }} успешно · записей: {{ status.stats.pollEntries || 0 }} · A-запросов: {{ status.stats.aQuestions || 0 }} · A-ответов: {{ status.stats.aAnswers || 0 }} · принятых пар: {{ status.stats.acceptedObservations || 0 }}<span v-if="status.stats.pollError"> · {{ status.stats.pollError }}</span>
+    </p>
     <div v-if="status?.lastError" class="coreerr">{{ status.lastError }}</div>
     <div v-if="installed" class="coreact">
       <UiButton v-if="!status?.healthy" variant="primary" :busy="busy === 'start' || busy === 'restart'" @click="request('start')">Запустить</UiButton>
@@ -187,7 +190,7 @@ async function upload(e: Event): Promise<void> {
 .aghrow{padding:8px 0 4px;border-bottom:1px dashed var(--border)}
 .coreline{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .coreerr{color:var(--warn);font-size:12px;margin-top:4px;word-break:break-word}
-.hint{font-size:12px;color:var(--dim);margin:5px 0 10px}\n.toggle{display:flex;align-items:center;gap:7px;margin-top:8px;font-size:12px}
+.hint{font-size:12px;color:var(--dim);margin:5px 0 10px}.pollhint{font-size:11px;color:var(--dim);margin:4px 0 8px;overflow-wrap:anywhere}.pollhint.pollerr{color:var(--warn)}\n.toggle{display:flex;align-items:center;gap:7px;margin-top:8px;font-size:12px}
 .access{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin-top:8px}
 .access-url{flex:1 1 320px}.access-auth{flex:1 1 160px}
 </style>

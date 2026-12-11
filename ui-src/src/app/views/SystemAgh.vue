@@ -11,7 +11,6 @@ type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean; manuallyStopped?: boolean
   url: string; aghUrl: string; authConfigured?: boolean; aghConnection?: "connected" | "disconnected" | "error"; aghConnectionError?: string; stats?: { table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string
-  connection?: { state: string; detail?: string }
 }
 type Release = { tag?: string; updateAvailable?: boolean; asset?: { name: string } | null }
 const { confirm } = useConfirm()
@@ -145,12 +144,6 @@ async function upload(e: Event): Promise<void> {
       <UiBadge v-else-if="status?.aghConnection === 'disconnected'" text="AdGuard Home: Не подключён" variant="warn" :tooltip="status?.aghConnectionError || 'AdGuard Home недоступен'" />
       <UiBadge v-if="installed && !status?.managed" text="не установлен MAWG" variant="warn" />
       <UiBadge :text="!installed ? 'не установлен' : status?.healthy ? 'работает' : status?.manuallyStopped ? 'остановлен' : 'не отвечает'" :variant="status?.healthy ? 'ok' : status?.manuallyStopped ? 'warn' : 'muted'" />
-      <UiBadge v-if="installed && status?.connection?.state === 'connected'" text="AGH: подключен" variant="ok" tooltip="Связь с API AdGuard Home работает." />
-      <UiBadge v-else-if="installed && status?.connection?.state === 'auth_error'" text="AGH: ошибка авторизации" variant="err" :tooltip="status.connection.detail" />
-      <UiBadge v-else-if="installed && status?.connection?.state === 'unreachable'" text="AGH: не подключен" variant="warn" :tooltip="status.connection.detail" />
-      <UiBadge v-else-if="installed && status?.connection?.state === 'api_error'" text="AGH: ошибка API" variant="err" :tooltip="status.connection.detail" />
-      <UiBadge v-else-if="installed && status?.connection?.state === 'config_error'" text="AGH: ошибка адреса" variant="err" :tooltip="status.connection.detail" />
-      <UiBadge v-else-if="installed" text="AGH: не проверен" variant="muted" tooltip="Статус подключения пока не получен." />
       <UiBadge v-if="status?.stats?.table" :text="`имён: ${status.stats.table.names || 0} · адресов: ${status.stats.table.addresses || 0} · память: ${Math.ceil((status.stats.table.memory || 0) / 1024)} КБ`" variant="info" />
       <UiBadge v-if="status?.learned?.total" :text="`в группы: ${status.learned.total} (${learnedGroups} шт.)`" variant="ok" />
       <UiBadge v-if="release?.updateAvailable" text="доступно обновление" variant="info" />

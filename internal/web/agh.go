@@ -25,16 +25,25 @@ func (s *Server) waitAghHealth(timeout time.Duration)bool{c:=s.aghClient();deadl
 // probeAdGuardHome checks the upstream AdGuard Home API separately from the local collector.
 func (s *Server) probeAdGuardHome(ctx context.Context) (string, string) {
  _, _, auth := s.store.AghSettings()
- baseURL := strings.TrimRight(strings.TrimSpace(s.store.AghSourceURL()), "/")
- req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/control/status", nil)
- if err != nil { return "disconnected", "Некорректный адрес AdGuard Home" }
+ return probeAdGuardHomeURL(ctx, s.store.AghSourceURL(), auth)
+}
+
+func probeAdGuardHomeURL(ctx context.Context, rawURL, auth string) (string, string) {
+ u, err := url.Parse(strings.TrimSpace(rawURL))
+ if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+  return "error", "Некорректный адрес AdGuard Home"
+ }
+ u.Path, u.RawPath, u.RawQuery, u.Fragment = "/control/status", "", "", ""
+ probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+ defer cancel()
+ req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
+ if err != nil { return "error", "Не удалось сформировать запрос к AdGuard Home" }
  if auth != "" {
   raw, decodeErr := base64.StdEncoding.DecodeString(auth)
   if decodeErr != nil { return "error", "Не удалось прочитать сохранённые данные авторизации" }
   req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(raw))
  }
- client := &http.Client{Timeout: 5*time.Second}
- resp, err := client.Do(req)
+ resp, err := (&http.Client{Timeout: 5*time.Second}).Do(req)
  if err != nil { return "disconnected", "Не удалось связаться с AdGuard Home: "+err.Error() }
  defer resp.Body.Close()
  _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
@@ -48,49 +57,10 @@ func (s *Server) probeAdGuardHome(ctx context.Context) (string, string) {
  }
 }
 
-type aghConnectionView struct {
- State string `json:"state"`
- Detail string `json:"detail,omitempty"`
-}
-
-// checkAghConnection checks the AdGuard Home control API independently
-// from the local collector health endpoint.
-func checkAghConnection(rawURL, auth string) aghConnectionView {
- if strings.TrimSpace(rawURL)=="" {
-  return aghConnectionView{State:"unconfigured",Detail:"Не указан адрес AdGuard Home."}
- }
- u,err:=url.Parse(strings.TrimSpace(rawURL))
- if err!=nil || (u.Scheme!="http" && u.Scheme!="https") || u.Host=="" {
-  return aghConnectionView{State:"config_error",Detail:"Некорректный адрес AdGuard Home."}
- }
- u.Path="/control/status"
- u.RawPath=""
- u.RawQuery=""
- u.Fragment=""
- ctx,cancel:=context.WithTimeout(context.Background(),4*time.Second)
- defer cancel()
- req,err:=http.NewRequestWithContext(ctx,http.MethodGet,u.String(),nil)
- if err!=nil { return aghConnectionView{State:"config_error",Detail:"Не удалось сформировать запрос к AdGuard Home."} }
- if auth!="" { req.Header.Set("Authorization","Basic "+auth) }
- resp,err:=(&http.Client{Timeout:4*time.Second}).Do(req)
- if err!=nil {
-  return aghConnectionView{State:"unreachable",Detail:"AdGuard Home недоступен: проверьте адрес, порт и доступность сервиса."}
- }
- defer resp.Body.Close()
- if resp.StatusCode==http.StatusUnauthorized || resp.StatusCode==http.StatusForbidden {
-  return aghConnectionView{State:"auth_error",Detail:"AdGuard Home отклонил авторизацию: проверьте логин и пароль."}
- }
- if resp.StatusCode<200 || resp.StatusCode>=300 {
-  return aghConnectionView{State:"api_error",Detail:fmt.Sprintf("AdGuard Home вернул HTTP %d при проверке API.",resp.StatusCode)}
- }
- return aghConnectionView{State:"connected"}
-}
-
 func (s *Server) getAghStatus(w http.ResponseWriter,r *http.Request){
  p:=s.aghPaths();enabled,collectorURL,auth:=s.store.AghSettings(); sourceURL:=s.store.AghSourceURL()
  authUsername:="";if raw,e:=base64.StdEncoding.DecodeString(auth);e==nil{if i:=strings.IndexByte(string(raw),':');i>=0{authUsername=string(raw[:i])}}
  out:=map[string]any{"installed":agh.Installed(p),"managed":agh.ManagedByMawg(p),"enabled":enabled,"url":collectorURL,"aghUrl":sourceURL,"authConfigured":auth!="","authUsername":authUsername,"arch":aghAssetArch()}
- out["connection"]=checkAghConnection(sourceURL,auth)
  connection, connectionError := s.probeAdGuardHome(r.Context())
  out["aghConnection"] = connection
  if connectionError != "" { out["aghConnectionError"] = connectionError }

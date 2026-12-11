@@ -89,6 +89,14 @@ type Stats struct {
 	Packets      int64  `json:"packets"`
 	KernelDrops  int64  `json:"kernel_drops"`
 	Observations int64  `json:"observations"`
+	PollAttempts int64  `json:"poll_attempts"`
+	PollOK       int64  `json:"poll_ok"`
+	PollEntries  int64  `json:"poll_entries"`
+	AQuestions   int64  `json:"a_questions"`
+	AAnswers     int64  `json:"a_answers"`
+	Accepted     int64  `json:"accepted_observations"`
+	LastPoll     int64  `json:"last_poll"`
+	PollError    string `json:"poll_error"`
 	Table        struct {
 		Names     int64 `json:"names"`
 		Addresses int64 `json:"addresses"`

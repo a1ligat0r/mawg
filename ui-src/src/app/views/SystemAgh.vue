@@ -9,7 +9,7 @@ const props = defineProps<{ busyId: string; runInstall: (payload: { id: string }
 
 type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean; manuallyStopped?: boolean
-  url: string; aghUrl: string; authConfigured?: boolean; stats?: { table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
+  url: string; aghUrl: string; authConfigured?: boolean; aghConnection?: "connected" | "disconnected" | "error"; aghConnectionError?: string; stats?: { table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string
 }
 type Release = { tag?: string; updateAvailable?: boolean; asset?: { name: string } | null }
@@ -135,6 +135,9 @@ async function upload(e: Event): Promise<void> {
     <div class="coreline">
       <b>agh-for-mawg</b>
       <UiBadge v-if="installed" :text="status?.version || 'установлен'" variant="info" />
+      <UiBadge v-if="status?.aghConnection === 'connected'" text="AdGuard Home: Подключен" variant="ok" />
+      <UiBadge v-else-if="status?.aghConnection === 'error'" text="AdGuard Home: Ошибка" variant="err" :tooltip="status?.aghConnectionError || 'Ошибка подключения к AdGuard Home'" />
+      <UiBadge v-else-if="status?.aghConnection === 'disconnected'" text="AdGuard Home: Не подключён" variant="warn" :tooltip="status?.aghConnectionError || 'AdGuard Home недоступен'" />
       <UiBadge v-if="installed && !status?.managed" text="не установлен MAWG" variant="warn" />
       <UiBadge :text="!installed ? 'не установлен' : status?.healthy ? 'работает' : status?.manuallyStopped ? 'остановлен' : 'не отвечает'" :variant="status?.healthy ? 'ok' : status?.manuallyStopped ? 'warn' : 'muted'" />
       <UiBadge v-if="status?.stats?.table" :text="`имён: ${status.stats.table.names || 0} · адресов: ${status.stats.table.addresses || 0} · память: ${Math.ceil((status.stats.table.memory || 0) / 1024)} КБ`" variant="info" />

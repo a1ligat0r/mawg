@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"mawg/internal/agh"
 	"mawg/internal/platform/keenetic"
 	"mawg/internal/provision"
 	"mawg/internal/sniq"
@@ -41,6 +42,23 @@ func (s *Server) systemCheck() provision.Result {
 	// MagiTrickle: opkg-версия пакета != ревизии нашего бинаря (форк
 	// ставится поверх пакета) - показываем реальную
 	s.enrichMagitrickleVersion(res.Items)
+	// AGH-коллектор ставится из GitHub Releases; действие установки проходит
+	// через общий поток зависимостей, как у sniq.
+	ap := s.aghPaths()
+	if agh.Installed(ap) {
+		note := "коллектор DNS-журнала; управляется карточкой ниже"
+		if !agh.ManagedByMawg(ap) {
+			note = "установлен вне панели: заменять и удалять не буду"
+		}
+		res.Items = append(res.Items, provision.Item{ID: "agh-for-mawg", Title: "AGH-коллектор agh-for-mawg", Installed: true, Version: aghMarkerVersion(ap), Note: note})
+	} else {
+		res.Items = append(res.Items, provision.Item{
+			ID: "agh-for-mawg", Title: "AGH-коллектор agh-for-mawg", Installed: false,
+			Action: "agh-for-mawg", ActionLabel: "установить",
+			Note: "читает DNS-журнал AdGuard Home и передаёт адреса в MagiTrickle",
+			Confirm: "Коллектор скачивается из GitHub Releases, проверяется тест-запуском и устанавливается системной службой с автозапуском. Сам AdGuard Home не изменяется.",
+		})
+	}
 	// sniq ставится нашим кодом из релиза GitHub (126-док): строка как у MT,
 	// действие перехватывает postSystemInstall
 	p := s.sniqPaths()
@@ -122,6 +140,11 @@ func (s *Server) postSystemInstall(w http.ResponseWriter, r *http.Request) {
 	// под opkg/apk) - шелл-скрипт bin.magitrickle.dev больше не предлагаем
 	if req.ID == "magitrickle" {
 		s.installMagitrickle(w, r)
+		return
+	}
+	// AGH-коллектор устанавливается собственным проверяющим установщиком.
+	if req.ID == "agh-for-mawg" {
+		s.postAghInstall(w, r)
 		return
 	}
 	// sniq - из релиза GitHub своим установщиком (126-док)

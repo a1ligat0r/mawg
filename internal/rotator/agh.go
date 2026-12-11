@@ -51,6 +51,8 @@ type aghWorker struct {
 	lastErr    string
 	lastOK     time.Time
 	enabled    bool
+	// manuallyStopped blocks supervisor restarts until an explicit start/restart.
+	manuallyStopped bool
 	// teardownDone - демонтаж managed-правил после выключения сделан
 	teardownDone bool
 	// skippedSeen - regex-правила вне stdlib уже помечены в журнал
@@ -97,7 +99,8 @@ type AghStatus struct {
 	LastError string         `json:"lastError,omitempty"`
 	LastOK    string         `json:"lastOk,omitempty"`
 	Groups    map[string]int `json:"groups"`
-	Total     int            `json:"total"`
+	Total           int            `json:"total"`
+	ManuallyStopped bool           `json:"manuallyStopped"`
 }
 
 func (w *aghWorker) status() AghStatus {
@@ -108,7 +111,8 @@ func (w *aghWorker) status() AghStatus {
 		Healthy:   w.fails == 0 && !w.lastOK.IsZero(),
 		LastError: w.lastErr,
 		Groups:    w.learned.Counts(),
-		Total:     w.learned.Total(),
+		Total:           w.learned.Total(),
+		ManuallyStopped: w.manuallyStopped,
 	}
 	if !w.lastOK.IsZero() {
 		st.LastOK = w.now().Sub(w.lastOK).Truncate(time.Second).String()
@@ -159,11 +163,16 @@ func (w *aghWorker) tick(ctx context.Context) {
 	w.poll(ctx)
 }
 
-// supervise - рестарт больного демона: только при включённой интеграции
-// (пользовательский «стоп» из карточки не воюем), установленном бинаре и
-// в рамках бюджета; иначе просто ждём.
+	// supervise restarts only unexpectedly failed daemons. A manual stop is
+	// sticky until the user explicitly starts or restarts the collector.
 func (w *aghWorker) supervise(ctx context.Context, fails int) {
-	if fails < aghSickTicks || !w.enabled {
+	if fails < aghSickTicks {
+		return
+	}
+	w.mu.Lock()
+	blocked := !w.enabled || w.manuallyStopped
+	w.mu.Unlock()
+	if blocked {
 		return
 	}
 	if w.Restart == nil || w.BinPresent == nil || !w.BinPresent() {
@@ -189,6 +198,22 @@ func (w *aghWorker) supervise(ctx context.Context, fails int) {
 		return
 	}
 	w.store.LogEvent("agh", "supervise", "демон не отвечал, перезапущен надзором mawg")
+}
+
+
+// markManuallyStopped prevents the health supervisor from undoing a user stop.
+func (w *aghWorker) markManuallyStopped() {
+	w.mu.Lock()
+	w.manuallyStopped = true
+	w.mu.Unlock()
+}
+
+// allowManualStart clears the manual-stop latch after an explicit successful start.
+func (w *aghWorker) allowManualStart() {
+	w.mu.Lock()
+	w.manuallyStopped = false
+	w.fails = 0
+	w.mu.Unlock()
 }
 
 func (w *aghWorker) poll(ctx context.Context) {

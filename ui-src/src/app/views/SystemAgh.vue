@@ -5,8 +5,10 @@ import { api } from '../../api/client'
 import { useConfirm } from '../../stores/confirm'
 import { useToast } from '../../stores/toast'
 
+const props = defineProps<{ busyId: string; runInstall: (payload: { id: string }) => Promise<void> }>()
+
 type Status = {
-  installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean
+  installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean; manuallyStopped?: boolean
   url: string; aghUrl: string; authConfigured?: boolean; stats?: { table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string
 }
@@ -67,7 +69,7 @@ async function request(action: string): Promise<void> {
       title: action === 'uninstall' ? 'Удалить коллектор AGH?' : 'Остановить коллектор AGH?',
       text: action === 'uninstall'
         ? 'Будут удалены бинарь, служба и конфигурация коллектора. Правила, созданные источником AGH, будут сняты. Сам AdGuard Home не затрагивается.'
-        : 'Сбор новых DNS-ответов остановится. Автозапуск службы при загрузке роутера останется включён.',
+        : 'Сбор новых DNS-ответов остановится. MAWG не будет перезапускать коллектор автоматически; автозапуск службы при загрузке роутера останется включён.',
       okLabel: action === 'uninstall' ? 'Удалить' : 'Остановить',
     })
     if (!ok) return
@@ -80,25 +82,19 @@ async function request(action: string): Promise<void> {
   } catch (e) { push(e instanceof Error ? e.message : String(e), true) }
   finally { busy.value = '' }
 }
-async function install(source: 'github' | 'archive'): Promise<void> {
-  if (busy.value) return
+async function install(): Promise<void> {
+  if (props.busyId) return
+  const updating = installed.value
   const ok = await confirm({
-    title: source === 'github' ? 'Установить/обновить коллектор AGH?' : 'Установить коллектор из архива?',
-    text: source === 'github'
-      ? 'MAWG скачает последний совместимый архив из GitHub Releases, проверит бинарь запуском версии и установит службу с автозапуском.'
-      : 'MAWG распакует архив, проверит бинарь запуском версии и установит службу с автозапуском.',
-    okLabel: 'Продолжить',
+    title: updating ? 'Обновить коллектор AGH?' : 'Установить коллектор AGH?',
+    text: 'MAWG скачает последний совместимый архив из GitHub Releases, проверит бинарь запуском версии и установит службу с автозапуском.',
+    okLabel: updating ? 'Обновить' : 'Установить',
   })
   if (!ok) return
   if (!await save(password.value || null)) return
-  busy.value = source
-  try {
-    const r = await api<{ok?: boolean; error?: string; version?: string}>( 'POST', '/agh/install', {})
-    if (!r.ok) throw new Error(r.error || 'Установка не удалась')
-    push('Коллектор AGH установлен: ' + (r.version || 'готово'))
-    await refresh(); await loadRelease()
-  } catch (e) { push(e instanceof Error ? e.message : String(e), true) }
-  finally { busy.value = '' }
+  await props.runInstall({ id: 'agh-for-mawg' })
+  await refresh()
+  await loadRelease()
 }
 function selectArchive(): void {
   archiveInput.value?.click()
@@ -132,7 +128,6 @@ async function upload(e: Event): Promise<void> {
         <input ref="archiveInput" type="file" accept=".tar.gz,.gz" hidden @change="upload">
         <UiButton :busy="busy === 'archive'" @click="selectArchive">Загрузить архив</UiButton>
       </div>
-      <UiButton :busy="busy === 'github'" @click="install('github')">Установить / GitHub</UiButton>
       <UiButton :busy="busy === 'refresh'" @click="refresh">Обновить статус</UiButton>
     </span>
   </div>
@@ -141,7 +136,7 @@ async function upload(e: Event): Promise<void> {
       <b>agh-for-mawg</b>
       <UiBadge v-if="installed" :text="status?.version || 'установлен'" variant="info" />
       <UiBadge v-if="installed && !status?.managed" text="не установлен MAWG" variant="warn" />
-      <UiBadge :text="status?.healthy ? 'работает' : installed ? 'не отвечает' : 'не установлен'" :variant="status?.healthy ? 'ok' : 'muted'" />
+      <UiBadge :text="!installed ? 'не установлен' : status?.healthy ? 'работает' : status?.manuallyStopped ? 'остановлен' : 'не отвечает'" :variant="status?.healthy ? 'ok' : status?.manuallyStopped ? 'warn' : 'muted'" />
       <UiBadge v-if="status?.stats?.table" :text="`имён: ${status.stats.table.names || 0} · адресов: ${status.stats.table.addresses || 0} · память: ${Math.ceil((status.stats.table.memory || 0) / 1024)} КБ`" variant="info" />
       <UiBadge v-if="status?.learned?.total" :text="`в группы: ${status.learned.total} (${learnedGroups} шт.)`" variant="ok" />
       <UiBadge v-if="release?.updateAvailable" text="доступно обновление" variant="info" />
@@ -149,13 +144,18 @@ async function upload(e: Event): Promise<void> {
     <p class="hint">Коллектор читает журнал AdGuard Home и передаёт MAWG реальные DNS A-ответы. Настройки DNS клиентов и upstream AGH не меняются. SNIQ остаётся независимым источником.</p>
     <div v-if="status?.lastError" class="coreerr">{{ status.lastError }}</div>
     <div v-if="installed" class="coreact">
-      <UiButton v-if="!status?.healthy" variant="primary" :busy="busy === 'start' || busy === 'restart'" @click="request(status?.running ? 'restart' : 'start')">{{ status?.running ? 'Перезапустить' : 'Запустить' }}</UiButton>
+      <UiButton v-if="!status?.healthy" variant="primary" :busy="busy === 'start' || busy === 'restart'" @click="request('start')">Запустить</UiButton>
       <UiButton v-if="status?.healthy" :busy="busy === 'stop'" @click="request('stop')">Остановить</UiButton>
-      <UiButton v-if="release?.updateAvailable" :busy="busy === 'github'" @click="install('github')">Обновить</UiButton>
+      <UiButton v-if="release?.updateAvailable" :busy="props.busyId === 'agh-for-mawg'" :disabled="!!props.busyId" @click="install">Обновить</UiButton>
       <UiButton v-if="status?.managed" variant="danger" :busy="busy === 'uninstall'" @click="request('uninstall')">Удалить</UiButton>
     </div>
-    <label class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
-    <div class="access">
+    <div v-else class="coreact">
+      <UiButton variant="primary" :busy="props.busyId === 'agh-for-mawg'" :disabled="!!props.busyId" @click="install">Установить</UiButton>
+      <UiHint text="или строкой в таблице зависимостей выше" />
+    </div>
+    <template v-if="installed">
+      <label class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
+      <div class="access">
       <UiInput v-model="aghURL" label="Адрес AdGuard Home (без пути)" mono placeholder="http://192.168.1.2:3000" class="access-url" />
       <UiHint text="Укажите только протокол, IP/домен и порт. Путь /control/querylog?limit=1000 добавляется автоматически." />
       <UiInput v-model="username" label="Логин AGH" placeholder="пользователь AdGuard Home" class="access-auth" />
@@ -167,7 +167,8 @@ async function upload(e: Event): Promise<void> {
       <UiInput v-model="collectorURL" label="Локальный API коллектора (MAWG)" mono placeholder="http://127.0.0.1:8097" class="access-url" />
       <UiHint text="Это адрес демона на роутере, не адрес самого AdGuard Home." />
       <UiButton variant="primary" :busy="saving" @click="save(null)">Сохранить URL</UiButton>
-    </div>
+      </div>
+    </template>
   </div>
 </template>
 

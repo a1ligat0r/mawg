@@ -298,3 +298,39 @@ func TestAghWorkerURLChangeResets(t *testing.T) {
 		t.Fatal("managed-правила сняты после пересборки")
 	}
 }
+
+
+// A manual stop must suppress supervisor restarts until an explicit start.
+func TestAghWorkerManualStopBlocksSupervision(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(dead.Close)
+	_, mtURL, _, _ := aghStands(t)
+	w, _ := newTestAghWorker(t, dead.URL, mtURL)
+	var restarts int32
+	w.Restart = func(ctx context.Context) error { atomic.AddInt32(&restarts, 1); return nil }
+	w.BinPresent = func() bool { return true }
+
+	w.markManuallyStopped()
+	for i := 0; i < aghSickTicks*3; i++ {
+		w.tick(context.Background())
+	}
+	if got := atomic.LoadInt32(&restarts); got != 0 {
+		t.Fatalf("ручная остановка не должна запускать надзорный рестарт: %d", got)
+	}
+	if !w.status().ManuallyStopped {
+		t.Fatal("статус должен показывать ручную остановку")
+	}
+
+	w.allowManualStart()
+	for i := 0; i < aghSickTicks; i++ {
+		w.tick(context.Background())
+	}
+	if got := atomic.LoadInt32(&restarts); got != 1 {
+		t.Fatalf("после явного старта надзор должен снова работать, рестарты: %d", got)
+	}
+	if w.status().ManuallyStopped {
+		t.Fatal("флаг ручной остановки должен сброситься")
+	}
+}

@@ -29,7 +29,7 @@ func (s *Server) getAghStatus(w http.ResponseWriter,r *http.Request){
  version:=aghMarkerVersion(p)
  if healthy {if v,e:=c.Version(r.Context());e==nil&&v!=""{version=v};if st,e:=c.Stats(r.Context());e==nil{out["stats"]=st}}
  out["version"]=version;if agh.Installed(p){out["running"]=healthy}
- if s.engine!=nil{st:=s.engine.AghStatus();out["learned"]=map[string]any{"groups":st.Groups,"total":st.Total};if st.LastError!=""{out["lastError"]=st.LastError};if st.LastOK!=""{out["lastOk"]=st.LastOK}}
+ if s.engine!=nil{st:=s.engine.AghStatus();out["learned"]=map[string]any{"groups":st.Groups,"total":st.Total};out["manuallyStopped"]=st.ManuallyStopped;if st.LastError!=""{out["lastError"]=st.LastError};if st.LastOK!=""{out["lastOk"]=st.LastOK}}
  writeJSON(w,http.StatusOK,out)
 }
 func aghAssetArch()string{a,_,e:=agh.DetectArch();if e!=nil{return ""};return agh.AssetArch(a)}
@@ -48,7 +48,7 @@ func (s *Server) putAghSettings(w http.ResponseWriter,r *http.Request){
  if req.CollectorURL==""{req.CollectorURL="http://127.0.0.1:8097"};if req.AGHURL==""{req.AGHURL="http://192.168.1.2:3000"}
  if e:=s.store.SetAghSettings(req.Enabled,req.CollectorURL,req.AGHURL,auth);e!=nil{writeErr(w,e);return}
  p:=s.aghPaths()
- if agh.Installed(p) && (req.Password!=nil || req.AGHURL!="" || req.CollectorURL!="") {if e:=agh.WriteAGHConfig(p,req.AGHURL,auth);e!=nil{writeErr(w,fmt.Errorf("настройки сохранены в MAWG, но конфиг коллектора не записан: %w",e));return};if e:=agh.Service(p,"restart",nil);e!=nil{writeErr(w,fmt.Errorf("конфиг сохранён, но рестарт коллектора не удался: %w",e));return}}
+ if agh.Installed(p) && (req.Password!=nil || req.AGHURL!="" || req.CollectorURL!="") {if e:=agh.WriteAGHConfig(p,req.AGHURL,auth);e!=nil{writeErr(w,fmt.Errorf("настройки сохранены в MAWG, но конфиг коллектора не записан: %w",e));return};if (s.engine==nil || !s.engine.AghManuallyStopped()) {if e:=agh.Service(p,"restart",nil);e!=nil{writeErr(w,fmt.Errorf("конфиг сохранён, но рестарт коллектора не удался: %w",e));return}}}
  msg:="выключен";if req.Enabled{msg="включён"};s.store.LogEvent("agh","settings","сбор DNS-ответов AGH "+msg)
  writeJSON(w,http.StatusOK,map[string]any{"enabled":req.Enabled,"url":req.CollectorURL,"aghUrl":req.AGHURL,"authConfigured":auth!=""})
 }
@@ -69,8 +69,8 @@ func (s *Server) postAghUpload(w http.ResponseWriter,r *http.Request){
 func (s *Server) postAghPower(w http.ResponseWriter,r *http.Request){
  var req struct{Action string `json:"action"`};if e:=json.NewDecoder(r.Body).Decode(&req);e!=nil||req.Action==""{writeErr(w,fmt.Errorf("нужно действие start|stop|restart|uninstall"));return}
  p:=s.aghPaths();if !agh.Installed(p)&&req.Action!="uninstall"{writeErr(w,fmt.Errorf("коллектор AGH не установлен"));return}
- switch req.Action{case "start","restart":if e:=agh.Service(p,req.Action,nil);e!=nil{writeErr(w,e);return};if !s.waitAghHealth(15*time.Second){writeErr(w,fmt.Errorf("коллектор не поднялся за 15 секунд"));return}
- case "stop":if e:=agh.Service(p,"stop",nil);e!=nil{writeErr(w,e);return}
+ switch req.Action{case "start","restart":if e:=agh.Service(p,req.Action,nil);e!=nil{writeErr(w,e);return};if !s.waitAghHealth(15*time.Second){writeErr(w,fmt.Errorf("коллектор не поднялся за 15 секунд"));return};if s.engine!=nil{s.engine.AghManualStart()}
+ case "stop":if s.engine!=nil{s.engine.AghManualStop()};if e:=agh.Service(p,"stop",nil);e!=nil{if s.engine!=nil{s.engine.AghManualStart()};writeErr(w,e);return}
  case "uninstall":if e:=agh.Uninstall(p,nil);e!=nil{writeErr(w,e);return};if s.engine!=nil{s.engine.AghTeardown()}
  default:writeErr(w,fmt.Errorf("неизвестное действие %q",req.Action));return}
  s.sysCache.reset();s.store.LogEvent("agh","power","действие "+req.Action);writeJSON(w,200,map[string]any{"ok":true})

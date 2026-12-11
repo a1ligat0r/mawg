@@ -45,7 +45,7 @@ func (s *Server) putAghSettings(w http.ResponseWriter,r *http.Request){
  if e:=json.NewDecoder(r.Body).Decode(&req);e!=nil{writeErr(w,fmt.Errorf("кривой запрос"));return}
  _,_,oldAuth:=s.store.AghSettings();auth:=oldAuth
  if req.Password!=nil { if *req.Password=="" {auth=""} else {user:=req.Username;if user==""&&oldAuth!=""{if raw,e:=base64.StdEncoding.DecodeString(oldAuth);e==nil{if i:=strings.IndexByte(string(raw),':');i>=0{user=string(raw[:i])}}};if user==""{writeErr(w,fmt.Errorf("укажите логин AdGuard Home"));return};auth=base64.StdEncoding.EncodeToString([]byte(user+":"+*req.Password))} }
- if req.CollectorURL==""{req.CollectorURL="http://127.0.0.1:8097"};if req.AGHURL==""{req.AGHURL="http://192.168.1.2:3000/control/querylog?limit=1000"}
+ if req.CollectorURL==""{req.CollectorURL="http://127.0.0.1:8097"};if req.AGHURL==""{req.AGHURL="http://192.168.1.2:3000"}
  if e:=s.store.SetAghSettings(req.Enabled,req.CollectorURL,req.AGHURL,auth);e!=nil{writeErr(w,e);return}
  p:=s.aghPaths()
  if agh.Installed(p) && (req.Password!=nil || req.AGHURL!="" || req.CollectorURL!="") {if e:=agh.WriteAGHConfig(p,req.AGHURL,auth);e!=nil{writeErr(w,fmt.Errorf("настройки сохранены в MAWG, но конфиг коллектора не записан: %w",e));return};if e:=agh.Service(p,"restart",nil);e!=nil{writeErr(w,fmt.Errorf("конфиг сохранён, но рестарт коллектора не удался: %w",e));return}}

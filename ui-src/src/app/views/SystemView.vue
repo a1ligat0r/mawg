@@ -292,7 +292,7 @@ const resultOpen = computed({
       :busy-id="busyId"
       :run-install="runInstall"
     />
-    <SystemAgh />
+    <SystemAgh :busy-id="busyId" :run-install="runInstall" />
     <SystemDiag />
   </UiCard>
 

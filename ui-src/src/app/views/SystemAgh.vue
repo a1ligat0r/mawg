@@ -9,7 +9,7 @@ const props = defineProps<{ busyId: string; runInstall: (payload: { id: string }
 
 type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean; manuallyStopped?: boolean
-  url: string; aghUrl: string; authConfigured?: boolean; aghConnection?: "connected" | "disconnected" | "error"; aghConnectionError?: string; stats?: { pollAttempts?: number; pollOK?: number; pollEntries?: number; aQuestions?: number; aAnswers?: number; acceptedObservations?: number; pollError?: string; table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
+  url: string; aghUrl: string; authConfigured?: boolean; aghConnection?: "connected" | "disconnected" | "error"; aghConnectionError?: string; stats?: { poll_attempts?: number; poll_ok?: number; poll_entries?: number; a_questions?: number; a_answers?: number; accepted_observations?: number; poll_error?: string; table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string
 }
 type Release = { tag?: string; updateAvailable?: boolean; asset?: { name: string } | null }
@@ -149,8 +149,8 @@ async function upload(e: Event): Promise<void> {
       <UiBadge v-if="release?.updateAvailable" text="доступно обновление" variant="info" />
     </div>
     <p class="hint">Коллектор читает журнал AdGuard Home и передаёт MAWG реальные DNS A-ответы. Настройки DNS клиентов и upstream AGH не меняются. SNIQ остаётся независимым источником.</p>
-    <p v-if="status?.stats?.pollAttempts !== undefined" class="pollhint" :class="{ pollerr: !!status.stats.pollError }">
-      Опрос журнала: {{ status.stats.pollOK || 0 }}/{{ status.stats.pollAttempts }} успешно · записей: {{ status.stats.pollEntries || 0 }} · A-запросов: {{ status.stats.aQuestions || 0 }} · A-ответов: {{ status.stats.aAnswers || 0 }} · принятых пар: {{ status.stats.acceptedObservations || 0 }}<span v-if="status.stats.pollError"> · {{ status.stats.pollError }}</span>
+    <p v-if="status?.stats?.poll_attempts !== undefined" class="pollhint" :class="{ pollerr: !!status.stats.poll_error }">
+      Опрос журнала: {{ status.stats.poll_ok || 0 }}/{{ status.stats.poll_attempts }} успешно · записей: {{ status.stats.poll_entries || 0 }} · A-запросов: {{ status.stats.a_questions || 0 }} · A-ответов: {{ status.stats.a_answers || 0 }} · принятых пар: {{ status.stats.accepted_observations || 0 }}<span v-if="status.stats.poll_error"> · {{ status.stats.poll_error }}</span>
     </p>
     <div v-if="status?.lastError" class="coreerr">{{ status.lastError }}</div>
     <div v-if="installed" class="coreact">

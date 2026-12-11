@@ -7,7 +7,7 @@ import { useToast } from '../../stores/toast'
 
 type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean
-  url: string; aghUrl: string; authConfigured?: boolean; authUsername?: string; arch?: string; version?: string
+  url: string; aghUrl: string; authConfigured?: boolean; stats?: { table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string
 }
 type Release = { tag?: string; updateAvailable?: boolean; asset?: { name: string } | null }
@@ -16,7 +16,7 @@ const { push } = useToast()
 const status = ref<Status | null>(null)
 const release = ref<Release | null>(null)
 const collectorURL = ref('http://127.0.0.1:8097')
-const aghURL = ref('http://192.168.1.2:3000/control/querylog?limit=1000')
+const aghURL = ref('http://192.168.1.2:3000')
 const username = ref('')
 const password = ref('')
 const enabled = ref(false)
@@ -137,7 +137,7 @@ async function upload(e: Event): Promise<void> {
       <UiBadge v-if="installed" :text="status?.version || 'установлен'" variant="info" />
       <UiBadge v-if="installed && !status?.managed" text="не установлен MAWG" variant="warn" />
       <UiBadge :text="status?.healthy ? 'работает' : installed ? 'не отвечает' : 'не установлен'" :variant="status?.healthy ? 'ok' : 'muted'" />
-      <UiBadge v-if="status?.learned?.total" :text="`в группы: ${status.learned.total} (${learnedGroups})`" variant="ok" />
+      <UiBadge v-if="status?.stats?.table" :text="`имён: ${status.stats.table.names || 0} · адресов: ${status.stats.table.addresses || 0} · память: ${Math.ceil((status.stats.table.memory || 0) / 1024)} КБ`" variant="info" />\n      <UiBadge v-if="status?.learned?.total" :text="`в группы: ${status.learned.total} (${learnedGroups} шт.)`" variant="ok" />
       <UiBadge v-if="release?.updateAvailable" text="доступно обновление" variant="info" />
     </div>
     <p class="hint">Коллектор читает журнал AdGuard Home и передаёт MAWG реальные DNS A-ответы. Настройки DNS клиентов и upstream AGH не меняются. SNIQ остаётся независимым источником.</p>
@@ -150,7 +150,7 @@ async function upload(e: Event): Promise<void> {
     </div>
     <label class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
     <div class="access">
-      <UiInput v-model="aghURL" label="URL журнала AdGuard Home" mono placeholder="http://192.168.1.2:3000/control/querylog?limit=1000" class="access-url" />
+      <UiInput v-model="aghURL" label="URL журнала AdGuard Home" mono placeholder="http://192.168.1.2:3000" class="access-url" />
       <UiInput v-model="username" label="Логин AGH" placeholder="пользователь AdGuard Home" class="access-auth" />
       <UiInput v-model="password" type="password" label="Пароль AGH" placeholder="пусто — не менять" class="access-auth" />
       <UiButton variant="primary" :busy="saving" @click="save(password || null)">Сохранить настройки AGH</UiButton>

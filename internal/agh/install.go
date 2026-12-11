@@ -48,14 +48,14 @@ func Install(ctx context.Context,o InstallOptions)(InstallResult,error){
  if Installed(o.Paths){_,_=o.run(o.InitScript,"stop")}
  if e=os.MkdirAll(filepath.Dir(o.Bin),0755);e!=nil{return res,e};staged:=o.Bin+".mawg-new";if e=os.WriteFile(staged,p.bin,0755);e!=nil{return res,e};if e=os.Rename(staged,o.Bin);e!=nil{return res,e}
  if o.OpenWrt { if len(p.openwrt)==0{return res,fmt.Errorf("в архиве нет OpenWrt init script")}; if e=os.MkdirAll(filepath.Dir(o.InitScript),0755);e!=nil{return res,e};if e=os.WriteFile(o.InitScript,p.openwrt,0755);e!=nil{return res,e} } else { if len(p.keen)==0{return res,fmt.Errorf("в архиве нет Keenetic init script")};if e=os.MkdirAll(filepath.Dir(o.InitScript),0755);e!=nil{return res,e};if e=os.WriteFile(o.InitScript,p.keen,0755);e!=nil{return res,e} }
- if o.AghURL!=""||o.AghAuth!="" { if e=WriteAGHConfig(o.Paths,o.AghURL,o.AghAuth);e!=nil{return res,e} } else if _,e=os.Stat(o.Conf);os.IsNotExist(e){if e=WriteAGHConfig(o.Paths,"http://192.168.1.2:3000/control/querylog?limit=1000","");e!=nil{return res,e}}
+ if o.AghURL!=""||o.AghAuth!="" { if e=WriteAGHConfig(o.Paths,o.AghURL,o.AghAuth);e!=nil{return res,e} } else if _,e=os.Stat(o.Conf);os.IsNotExist(e){if e=WriteAGHConfig(o.Paths,"http://192.168.1.2:3000","");e!=nil{return res,e}}
  if o.OpenWrt { _,_=o.run(o.InitScript,"enable") }
  if out,e=o.run(o.InitScript,"start");e!=nil{return res,fmt.Errorf("старт сервиса: %v: %s",e,strings.TrimSpace(string(out)))}
  if e=os.MkdirAll(o.MarkerDir,0755);e!=nil{return res,e};m,_:=json.Marshal(map[string]string{"version":res.Version,"tag":o.Asset.Name,"installed":time.Now().UTC().Format(time.RFC3339)});if e=os.WriteFile(filepath.Join(o.MarkerDir,marker),m,0600);e!=nil{return res,e}
  res.Log="Установлен бинарь; конфигурация AGH сохранена; служба запущена.";return res,nil
 }
 func WriteAGHConfig(p Paths,rawURL,auth string)error{
- if rawURL==""{rawURL="http://192.168.1.2:3000/control/querylog?limit=1000"}
+ if rawURL==""{rawURL="http://192.168.1.2:3000"}
  body:="AGH_URL="+shellQuote(rawURL)+"\nAGH_AUTH="+shellQuote(auth)+"\nAPI_PORT=8097\nINTERVAL=45\nTTL=86400\n"
  if e:=os.MkdirAll(filepath.Dir(p.Conf),0755);e!=nil{return e};tmp:=p.Conf+".tmp";if e:=os.WriteFile(tmp,[]byte(body),0600);e!=nil{return e};return os.Rename(tmp,p.Conf)
 }

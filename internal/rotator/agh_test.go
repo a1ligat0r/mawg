@@ -341,7 +341,7 @@ func TestAghWorkerManualStopBlocksSupervision(t *testing.T) {
 func TestAghExcludedSubnetsUsesOnlyEnabledBroadUserRules(t *testing.T) {
 	groups := []magitrickle.Group{
 		{ID: "on", Enable: true, Rules: []magitrickle.Rule{
-			{Type: "subnet", Rule: "203.0.112.0/22", Enable: true},
+			{Type: "subnet", Rule: "10.44.112.0/22", Enable: true},
 			{Type: "subnet", Rule: "198.51.100.1/32", Enable: true},
 			{Type: "subnet", Rule: "192.0.2.0/24", Enable: false},
 			{Type: "subnet", Rule: "10.0.0.0/8", Name: cascade.AghRuleName, Enable: true},
@@ -351,7 +351,7 @@ func TestAghExcludedSubnetsUsesOnlyEnabledBroadUserRules(t *testing.T) {
 		}},
 	}
 	got := aghExcludedSubnets(groups)
-	if len(got) != 1 || got[0] != "203.0.112.0/22" {
+	if len(got) != 1 || got[0] != "10.44.112.0/22" {
 		t.Fatalf("excluded subnets = %v", got)
 	}
 }

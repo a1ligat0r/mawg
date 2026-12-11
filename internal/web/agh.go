@@ -70,7 +70,7 @@ func (s *Server) postAghPower(w http.ResponseWriter,r *http.Request){
  var req struct{Action string `json:"action"`};if e:=json.NewDecoder(r.Body).Decode(&req);e!=nil||req.Action==""{writeErr(w,fmt.Errorf("нужно действие start|stop|restart|uninstall"));return}
  p:=s.aghPaths();if !agh.Installed(p)&&req.Action!="uninstall"{writeErr(w,fmt.Errorf("коллектор AGH не установлен"));return}
  switch req.Action{case "start","restart":if e:=agh.Service(p,req.Action,nil);e!=nil{writeErr(w,e);return};if !s.waitAghHealth(15*time.Second){writeErr(w,fmt.Errorf("коллектор не поднялся за 15 секунд"));return};if s.engine!=nil{s.engine.AghManualStart()}
- case "stop":if e:=agh.Service(p,"stop",nil);e!=nil{writeErr(w,e);return};if s.engine!=nil{s.engine.AghManualStop()}
+ case "stop":if s.engine!=nil{s.engine.AghManualStop()};if e:=agh.Service(p,"stop",nil);e!=nil{if s.engine!=nil{s.engine.AghManualStart()};writeErr(w,e);return}
  case "uninstall":if e:=agh.Uninstall(p,nil);e!=nil{writeErr(w,e);return};if s.engine!=nil{s.engine.AghTeardown()}
  default:writeErr(w,fmt.Errorf("неизвестное действие %q",req.Action));return}
  s.sysCache.reset();s.store.LogEvent("agh","power","действие "+req.Action);writeJSON(w,200,map[string]any{"ok":true})

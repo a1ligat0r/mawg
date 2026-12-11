@@ -72,6 +72,7 @@ regexes = [
 paths = [
   '''^internal/warp/sites_data\.go$''',
   '''^internal/warp/endpoints\.go$''',
+  '''^internal/rotator/agh_test\.go$''', # synthetic IPv4 values in test fixtures
   '''^internal/magitrickle/data/allow-domains/''',
   '''^internal/web/ui/''',
   '''^ui-src/public/''',

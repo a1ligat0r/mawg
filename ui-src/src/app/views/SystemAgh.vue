@@ -153,8 +153,9 @@ async function upload(e: Event): Promise<void> {
       <UiButton variant="primary" :busy="props.busyId === 'agh-for-mawg'" :disabled="!!props.busyId" @click="install">Установить</UiButton>
       <UiHint text="или строкой в таблице зависимостей выше" />
     </div>
-    <label class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
-    <div class="access">
+    <template v-if="installed">
+      <label class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
+      <div class="access">
       <UiInput v-model="aghURL" label="Адрес AdGuard Home (без пути)" mono placeholder="http://192.168.1.2:3000" class="access-url" />
       <UiHint text="Укажите только протокол, IP/домен и порт. Путь /control/querylog?limit=1000 добавляется автоматически." />
       <UiInput v-model="username" label="Логин AGH" placeholder="пользователь AdGuard Home" class="access-auth" />
@@ -166,7 +167,8 @@ async function upload(e: Event): Promise<void> {
       <UiInput v-model="collectorURL" label="Локальный API коллектора (MAWG)" mono placeholder="http://127.0.0.1:8097" class="access-url" />
       <UiHint text="Это адрес демона на роутере, не адрес самого AdGuard Home." />
       <UiButton variant="primary" :busy="saving" @click="save(null)">Сохранить URL</UiButton>
-    </div>
+      </div>
+    </template>
   </div>
 </template>
 

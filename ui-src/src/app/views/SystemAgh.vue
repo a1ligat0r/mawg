@@ -137,7 +137,8 @@ async function upload(e: Event): Promise<void> {
       <UiBadge v-if="installed" :text="status?.version || 'установлен'" variant="info" />
       <UiBadge v-if="installed && !status?.managed" text="не установлен MAWG" variant="warn" />
       <UiBadge :text="status?.healthy ? 'работает' : installed ? 'не отвечает' : 'не установлен'" :variant="status?.healthy ? 'ok' : 'muted'" />
-      <UiBadge v-if="status?.stats?.table" :text="`имён: ${status.stats.table.names || 0} · адресов: ${status.stats.table.addresses || 0} · память: ${Math.ceil((status.stats.table.memory || 0) / 1024)} КБ`" variant="info" />\n      <UiBadge v-if="status?.learned?.total" :text="`в группы: ${status.learned.total} (${learnedGroups} шт.)`" variant="ok" />
+      <UiBadge v-if="status?.stats?.table" :text="`имён: ${status.stats.table.names || 0} · адресов: ${status.stats.table.addresses || 0} · память: ${Math.ceil((status.stats.table.memory || 0) / 1024)} КБ`" variant="info" />
+      <UiBadge v-if="status?.learned?.total" :text="`в группы: ${status.learned.total} (${learnedGroups} шт.)`" variant="ok" />
       <UiBadge v-if="release?.updateAvailable" text="доступно обновление" variant="info" />
     </div>
     <p class="hint">Коллектор читает журнал AdGuard Home и передаёт MAWG реальные DNS A-ответы. Настройки DNS клиентов и upstream AGH не меняются. SNIQ остаётся независимым источником.</p>

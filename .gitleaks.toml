@@ -46,7 +46,6 @@ regexes = [
   '''^0\.7\.\d{1,2}\.\d{1,2}$''',  # старые версии mawg (selfupdate, 4-частные)
   '''^5\.0\.3\.0$''',   # версия AmneziaVPN-клиента (amnezia.go/gateway.go)
   # --- WARP-датацентры (internal/warp/endpoints.go, функциональные префиксы) ---
-  '''^internal/rotator/agh_test\.go$''', # synthetic IPv4 values in test fixtures
   '''^8\.39\.(125|204|214)\.\d{1,3}$''',
   '''^8\.47\.69\.\d{1,3}$''',
   '''^8\.6\.112\.10$''',
@@ -73,6 +72,7 @@ regexes = [
 paths = [
   '''^internal/warp/sites_data\.go$''',
   '''^internal/warp/endpoints\.go$''',
+  '''^internal/rotator/agh_test\.go$''', # synthetic IPv4 values in test fixtures
   '''^internal/magitrickle/data/allow-domains/''',
   '''^internal/web/ui/''',
   '''^ui-src/public/''',

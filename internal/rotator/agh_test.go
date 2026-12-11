@@ -24,6 +24,9 @@ func aghStands(t *testing.T) (aghURL, mtURL string, mtState *[]magitrickle.Group
 		switch r.URL.Path {
 		case "/healthz":
 			w.Write([]byte("ok\n"))
+		case "/api/v1/exclude-subnets":
+			if r.Method != http.MethodPut { http.NotFound(w, r); return }
+			w.WriteHeader(http.StatusOK)
 		case "/api/v1/dump":
 			s := seq.Add(1)
 			entries := []map[string]any{
@@ -332,5 +335,23 @@ func TestAghWorkerManualStopBlocksSupervision(t *testing.T) {
 	}
 	if w.status().ManuallyStopped {
 		t.Fatal("флаг ручной остановки должен сброситься")
+	}
+}
+
+func TestAghExcludedSubnetsUsesOnlyEnabledBroadUserRules(t *testing.T) {
+	groups := []magitrickle.Group{
+		{ID: "on", Enable: true, Rules: []magitrickle.Rule{
+			{Type: "subnet", Rule: "203.0.112.0/22", Enable: true},
+			{Type: "subnet", Rule: "198.51.100.1/32", Enable: true},
+			{Type: "subnet", Rule: "192.0.2.0/24", Enable: false},
+			{Type: "subnet", Rule: "10.0.0.0/8", Name: cascade.AghRuleName, Enable: true},
+		}},
+		{ID: "off", Enable: false, Rules: []magitrickle.Rule{
+			{Type: "subnet", Rule: "172.16.0.0/12", Enable: true},
+		}},
+	}
+	got := aghExcludedSubnets(groups)
+	if len(got) != 1 || got[0] != "203.0.112.0/22" {
+		t.Fatalf("excluded subnets = %v", got)
 	}
 }

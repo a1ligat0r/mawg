@@ -6,6 +6,7 @@ package sniq
 
 import (
 	"context"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -141,4 +142,29 @@ func (c *Client) Dump(ctx context.Context, since uint64, epoch uint32) (*Dump, e
 		return nil, err
 	}
 	return &out, nil
+}
+
+// SetExcludedSubnets replaces the collector's compact IPv4 CIDR filter.
+// The local collector avoids disk writes when the set is unchanged.
+func (c *Client) SetExcludedSubnets(ctx context.Context, subnets []string) error {
+	body := strings.Join(subnets, "\n")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.BaseURL+"/api/v1/exclude-subnets", bytes.NewBufferString(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "text/plain")
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("collector subnet filter: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
+	return nil
 }

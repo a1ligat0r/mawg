@@ -10,6 +10,7 @@ import type { SystemItem } from '../../api/types'
 import LxInstallDialog from './LxInstallDialog.vue'
 import SystemCores from './SystemCores.vue'
 import SystemSniq from './SystemSniq.vue'
+import SystemAgh from './SystemAgh.vue'
 import SystemDiag from './SystemDiag.vue'
 import SystemJournal from './SystemJournal.vue'
 import { SYSTEM_COLUMNS, busyTextOf, sourceLabel } from './systemLogic'
@@ -291,6 +292,7 @@ const resultOpen = computed({
       :busy-id="busyId"
       :run-install="runInstall"
     />
+    <SystemAgh :busy-id="busyId" :run-install="runInstall" />
     <SystemDiag />
   </UiCard>
 

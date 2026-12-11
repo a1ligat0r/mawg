@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
@@ -29,28 +30,29 @@ func TestAghSettingsAndStatus(t *testing.T) {
 	if resp.StatusCode != http.StatusOK { t.Fatalf("status: %d",resp.StatusCode) }
 }
 
-func TestCheckAghConnection(t *testing.T) {
+func TestProbeAdGuardHomeURL(t *testing.T) {
  t.Run("connected", func(t *testing.T) {
   ts:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request) {
    if r.URL.Path!="/control/status" { t.Errorf("unexpected path: %s",r.URL.Path) }
-   if r.Header.Get("Authorization")!="Basic "+base64.StdEncoding.EncodeToString([]byte("admin:secret")) { t.Errorf("missing basic auth") }
+   want:="Basic "+base64.StdEncoding.EncodeToString([]byte("admin:secret"))
+   if r.Header.Get("Authorization")!=want { t.Errorf("authorization header mismatch") }
    w.WriteHeader(http.StatusOK)
   }))
   defer ts.Close()
-  got:=checkAghConnection(ts.URL,base64.StdEncoding.EncodeToString([]byte("admin:secret")))
-  if got.State!="connected" { t.Fatalf("got %+v",got) }
+  state,detail:=probeAdGuardHomeURL(context.Background(),ts.URL+"/some/path?ignored=1",base64.StdEncoding.EncodeToString([]byte("admin:secret")))
+  if state!="connected" || detail!="" { t.Fatalf("got %q, %q",state,detail) }
  })
  t.Run("bad credentials", func(t *testing.T) {
   ts:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){w.WriteHeader(http.StatusUnauthorized)}))
   defer ts.Close()
-  got:=checkAghConnection(ts.URL,"")
-  if got.State!="auth_error" { t.Fatalf("got %+v",got) }
+  state,detail:=probeAdGuardHomeURL(context.Background(),ts.URL,"")
+  if state!="error" || !strings.Contains(detail,"логин/пароль") { t.Fatalf("got %q, %q",state,detail) }
  })
  t.Run("unreachable", func(t *testing.T) {
   ts:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){}))
   addr:=ts.URL
   ts.Close()
-  got:=checkAghConnection(addr,"")
-  if got.State!="unreachable" { t.Fatalf("got %+v",got) }
+  state,_:=probeAdGuardHomeURL(context.Background(),addr,"")
+  if state!="disconnected" { t.Fatalf("got %q",state) }
  })
 }

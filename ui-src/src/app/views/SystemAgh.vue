@@ -21,6 +21,7 @@ const username = ref('')
 const password = ref('')
 const enabled = ref(false)
 const busy = ref('')
+const archiveInput = ref<HTMLInputElement | null>(null)
 const saving = ref(false)
 const installed = computed(() => !!status.value?.installed)
 const learnedGroups = computed(() => Object.values(status.value?.learned?.groups || {}).filter(n => n > 0).length)
@@ -99,6 +100,10 @@ async function install(source: 'github' | 'archive'): Promise<void> {
   } catch (e) { push(e instanceof Error ? e.message : String(e), true) }
   finally { busy.value = '' }
 }
+function selectArchive(): void {
+  archiveInput.value?.click()
+}
+
 async function upload(e: Event): Promise<void> {
   const el = e.target as HTMLInputElement
   const file = el.files?.[0]; el.value = ''
@@ -123,10 +128,10 @@ async function upload(e: Event): Promise<void> {
   <div class="sect aghsect">
     <span>AdGuard Home — DNS-журнал</span>
     <span class="coresect-btns">
-      <label class="upload-label">
-        <input type="file" accept=".tar.gz,.gz" hidden @change="upload">
-        <UiButton :busy="busy === 'archive'">Загрузить архив</UiButton>
-      </label>
+      <div class="upload-label">
+        <input ref="archiveInput" type="file" accept=".tar.gz,.gz" hidden @change="upload">
+        <UiButton :busy="busy === 'archive'" @click="selectArchive">Загрузить архив</UiButton>
+      </div>
       <UiButton :busy="busy === 'github'" @click="install('github')">Установить / GitHub</UiButton>
       <UiButton :busy="busy === 'refresh'" @click="refresh">Обновить статус</UiButton>
     </span>

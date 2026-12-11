@@ -9,6 +9,8 @@ package rotator
 
 import (
 	"context"
+	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -216,21 +218,64 @@ func (w *aghWorker) allowManualStart() {
 	w.mu.Unlock()
 }
 
+
+// aghExcludedSubnets returns enabled, broad IPv4 subnet rules. /31 and /32
+// are intentionally ignored: they are host/small-link routes, not large
+// address pools. Auto-learned "agh" rules are excluded to prevent feedback.
+func aghExcludedSubnets(groups []magitrickle.Group) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, g := range groups {
+		if !g.Enable {
+			continue
+		}
+		for _, r := range g.Rules {
+			if !r.Enable || r.Type != "subnet" || r.Name == cascade.AghRuleName {
+				continue
+			}
+			_, network, err := net.ParseCIDR(r.Rule)
+			if err != nil {
+				continue
+			}
+			ones, bits := network.Mask.Size()
+			if bits != 32 || ones > 30 {
+				continue
+			}
+			cidr := network.String()
+			if !seen[cidr] {
+				seen[cidr] = true
+				out = append(out, cidr)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (w *aghWorker) poll(ctx context.Context) {
 	w.mu.Lock()
 	client, seq, epoch, haveCursor := w.client, w.seq, w.epoch, w.haveCursor
 	w.mu.Unlock()
 
+	// Subnet exclusions are derived from active MagiTrickle rules. Push the
+	// compact set before reading the next DNS delta so excluded answers never
+	// enter the collector's persistent table.
+	groups, err := w.mt.GroupsWithRules(ctx)
+	if err != nil {
+		return
+	}
+	if err := client.SetExcludedSubnets(ctx, aghExcludedSubnets(groups)); err != nil {
+		// Older collector binaries may not expose this endpoint yet; keep
+		// normal collection working and retry on the next tick.
+		w.mu.Lock()
+		w.lastErr = "фильтр подсетей коллектора: " + err.Error()
+		w.mu.Unlock()
+	}
 	dump, err := client.Dump(ctx, seq, epoch)
 	if err != nil {
 		w.mu.Lock()
 		w.lastErr = err.Error()
 		w.mu.Unlock()
-		return
-	}
-	// MT лежит - выучим на следующем тике: правила нужны для матчинга
-	groups, err := w.mt.GroupsWithRules(ctx)
-	if err != nil {
 		return
 	}
 	type target struct {

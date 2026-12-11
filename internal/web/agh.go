@@ -22,7 +22,7 @@ func (s *Server) aghClient() *sniq.Client { _,url,_:=s.store.AghSettings(); retu
 func aghMarkerVersion(p agh.Paths)string{b,e:=os.ReadFile(filepath.Join(p.MarkerDir,".installed-by-mawg"));if e!=nil{return ""};var m map[string]string;if json.Unmarshal(b,&m)!=nil{return ""};return m["version"]}
 func (s *Server) waitAghHealth(timeout time.Duration)bool{c:=s.aghClient();deadline:=time.Now().Add(timeout);for time.Now().Before(deadline){if c.Healthz(context.Background()){return true};time.Sleep(500*time.Millisecond)};return false}
 
-// probeAdGuardHome checks the upstream AdGuard Home API separately from the local collector.
+// probeAdGuardHome checks the exact query-log API used by the collector.
 func (s *Server) probeAdGuardHome(ctx context.Context) (string, string) {
  _, _, auth := s.store.AghSettings()
  return probeAdGuardHomeURL(ctx, s.store.AghSourceURL(), auth)
@@ -33,7 +33,7 @@ func probeAdGuardHomeURL(ctx context.Context, rawURL, auth string) (string, stri
  if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
   return "error", "Некорректный адрес AdGuard Home"
  }
- u.Path, u.RawPath, u.RawQuery, u.Fragment = "/control/status", "", "", ""
+ u.Path, u.RawPath, u.RawQuery, u.Fragment = "/control/querylog", "", "limit=1", ""
  probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
  defer cancel()
  req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)

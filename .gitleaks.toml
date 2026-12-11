@@ -46,6 +46,7 @@ regexes = [
   '''^0\.7\.\d{1,2}\.\d{1,2}$''',  # старые версии mawg (selfupdate, 4-частные)
   '''^5\.0\.3\.0$''',   # версия AmneziaVPN-клиента (amnezia.go/gateway.go)
   # --- WARP-датацентры (internal/warp/endpoints.go, функциональные префиксы) ---
+  '''^internal/rotator/agh_test\.go$''', # synthetic IPv4 values in test fixtures
   '''^8\.39\.(125|204|214)\.\d{1,3}$''',
   '''^8\.47\.69\.\d{1,3}$''',
   '''^8\.6\.112\.10$''',
@@ -71,58 +72,7 @@ regexes = [
 # gitleaks (ключи/токены) продолжают работать.
 paths = [
   '''^internal/warp/sites_data\.go$''',
-  '''^internal/warp/endpoints\.go
-  '''^internal/magitrickle/data/allow-domains/''',
-  '''^internal/web/ui/''',
-  '''^ui-src/public/''',
-]
-
-# Синтетические ключи тестовых фикстур (выдуманные base64/WG-ключи и
-# плейсхолдеры): стандартное правило generic-api-key ругается на них по
-# энтропии. Точные значения - реальный ключ здесь не пройдёт.
-[allowlist]
-description = "синтетические ключи тестовых фикстур; история: эндпоинт Proton в комментарии wgconf/address.go (60144956, IP убран из кода - не креденшал, переписывание запушенной истории дороже)"
-regexes = [
-  '''^SMAp//W\+/qjES6qfuxaVCM8jQlQtHhgDgHZrhDCfe00=$''',
-  '''^V0FSUC1TQ09VVC1URVNULUtFWS0wMDEtMjM0LTU2Nzg=$''',
-  '''^YMG9kWQIDtUsXb(YMG9kWQIDtUsXb)*(YMG9kWQ)?=?$''',
-  '''^bWC4hghUjJ6lD7F2QZ1rO0WEP7AezONJmXVssOFkR8E=$''',
-  '''^c3ludGhldGljLWhwLWtleQ==$''',
-  '''^gEyQZ7ioEGZMg6xF8Wwf0A9mifQodrcdrjDEzIwjNmw=$''',
-  '''^kLKh8p7664kHCd8rKtcfHWgmaWqzv1mTUAQxtCf/GVU=$''',
-  '''^uJd2xK5t0mFvqWz\+YbN8cLrA3eHh7oPqQ1wZsX4dC6k=$''',
-  '''^q9Xk1AbCdefGHIjklMNOpqrsTUVwxyz0123456789stu=$''',
-]
-commits = [
-  "601449569b54cffddaf90b4804e6c348df919a02",
-]
-'',
-  '''^internal/rotator/agh_test\.go
-  '''^internal/magitrickle/data/allow-domains/''',
-  '''^internal/web/ui/''',
-  '''^ui-src/public/''',
-]
-
-# Синтетические ключи тестовых фикстур (выдуманные base64/WG-ключи и
-# плейсхолдеры): стандартное правило generic-api-key ругается на них по
-# энтропии. Точные значения - реальный ключ здесь не пройдёт.
-[allowlist]
-description = "синтетические ключи тестовых фикстур; история: эндпоинт Proton в комментарии wgconf/address.go (60144956, IP убран из кода - не креденшал, переписывание запушенной истории дороже)"
-regexes = [
-  '''^SMAp//W\+/qjES6qfuxaVCM8jQlQtHhgDgHZrhDCfe00=$''',
-  '''^V0FSUC1TQ09VVC1URVNULUtFWS0wMDEtMjM0LTU2Nzg=$''',
-  '''^YMG9kWQIDtUsXb(YMG9kWQIDtUsXb)*(YMG9kWQ)?=?$''',
-  '''^bWC4hghUjJ6lD7F2QZ1rO0WEP7AezONJmXVssOFkR8E=$''',
-  '''^c3ludGhldGljLWhwLWtleQ==$''',
-  '''^gEyQZ7ioEGZMg6xF8Wwf0A9mifQodrcdrjDEzIwjNmw=$''',
-  '''^kLKh8p7664kHCd8rKtcfHWgmaWqzv1mTUAQxtCf/GVU=$''',
-  '''^uJd2xK5t0mFvqWz\+YbN8cLrA3eHh7oPqQ1wZsX4dC6k=$''',
-  '''^q9Xk1AbCdefGHIjklMNOpqrsTUVwxyz0123456789stu=$''',
-]
-commits = [
-  "601449569b54cffddaf90b4804e6c348df919a02",
-]
-'', # синтетические IPv4 в тестовых фикстурах
+  '''^internal/warp/endpoints\.go$''',
   '''^internal/magitrickle/data/allow-domains/''',
   '''^internal/web/ui/''',
   '''^ui-src/public/''',

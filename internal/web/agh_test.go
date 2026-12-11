@@ -33,7 +33,7 @@ func TestAghSettingsAndStatus(t *testing.T) {
 func TestProbeAdGuardHomeURL(t *testing.T) {
  t.Run("connected", func(t *testing.T) {
   ts:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request) {
-   if r.URL.Path!="/control/status" { t.Errorf("unexpected path: %s",r.URL.Path) }
+   if r.URL.Path!="/control/querylog" || r.URL.Query().Get("limit")!="1" { t.Errorf("unexpected query-log request: %s",r.URL.String()) }
    want:="Basic "+base64.StdEncoding.EncodeToString([]byte("admin:secret"))
    if r.Header.Get("Authorization")!=want { t.Errorf("authorization header mismatch") }
    w.WriteHeader(http.StatusOK)

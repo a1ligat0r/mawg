@@ -5,6 +5,8 @@ import { api } from '../../api/client'
 import { useConfirm } from '../../stores/confirm'
 import { useToast } from '../../stores/toast'
 
+const props = defineProps<{ busyId: string; runInstall: (payload: { id: string }) => Promise<void> }>()
+
 type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean; manuallyStopped?: boolean
   url: string; aghUrl: string; authConfigured?: boolean; stats?: { table?: { names?: number; addresses?: number; memory?: number } }; authUsername?: string; arch?: string; version?: string
@@ -80,25 +82,19 @@ async function request(action: string): Promise<void> {
   } catch (e) { push(e instanceof Error ? e.message : String(e), true) }
   finally { busy.value = '' }
 }
-async function install(source: 'github' | 'archive'): Promise<void> {
-  if (busy.value) return
+async function install(): Promise<void> {
+  if (props.busyId) return
+  const updating = installed.value
   const ok = await confirm({
-    title: source === 'github' ? 'Установить/обновить коллектор AGH?' : 'Установить коллектор из архива?',
-    text: source === 'github'
-      ? 'MAWG скачает последний совместимый архив из GitHub Releases, проверит бинарь запуском версии и установит службу с автозапуском.'
-      : 'MAWG распакует архив, проверит бинарь запуском версии и установит службу с автозапуском.',
-    okLabel: 'Продолжить',
+    title: updating ? 'Обновить коллектор AGH?' : 'Установить коллектор AGH?',
+    text: 'MAWG скачает последний совместимый архив из GitHub Releases, проверит бинарь запуском версии и установит службу с автозапуском.',
+    okLabel: updating ? 'Обновить' : 'Установить',
   })
   if (!ok) return
   if (!await save(password.value || null)) return
-  busy.value = source
-  try {
-    const r = await api<{ok?: boolean; error?: string; version?: string}>( 'POST', '/agh/install', {})
-    if (!r.ok) throw new Error(r.error || 'Установка не удалась')
-    push('Коллектор AGH установлен: ' + (r.version || 'готово'))
-    await refresh(); await loadRelease()
-  } catch (e) { push(e instanceof Error ? e.message : String(e), true) }
-  finally { busy.value = '' }
+  await props.runInstall({ id: 'agh-for-mawg' })
+  await refresh()
+  await loadRelease()
 }
 function selectArchive(): void {
   archiveInput.value?.click()
@@ -132,7 +128,6 @@ async function upload(e: Event): Promise<void> {
         <input ref="archiveInput" type="file" accept=".tar.gz,.gz" hidden @change="upload">
         <UiButton :busy="busy === 'archive'" @click="selectArchive">Загрузить архив</UiButton>
       </div>
-      <UiButton :busy="busy === 'github'" @click="install('github')">Установить / GitHub</UiButton>
       <UiButton :busy="busy === 'refresh'" @click="refresh">Обновить статус</UiButton>
     </span>
   </div>
@@ -151,8 +146,12 @@ async function upload(e: Event): Promise<void> {
     <div v-if="installed" class="coreact">
       <UiButton v-if="!status?.healthy" variant="primary" :busy="busy === 'start' || busy === 'restart'" @click="request('start')">Запустить</UiButton>
       <UiButton v-if="status?.healthy" :busy="busy === 'stop'" @click="request('stop')">Остановить</UiButton>
-      <UiButton v-if="release?.updateAvailable" :busy="busy === 'github'" @click="install('github')">Обновить</UiButton>
+      <UiButton v-if="release?.updateAvailable" :busy="props.busyId === 'agh-for-mawg'" :disabled="!!props.busyId" @click="install">Обновить</UiButton>
       <UiButton v-if="status?.managed" variant="danger" :busy="busy === 'uninstall'" @click="request('uninstall')">Удалить</UiButton>
+    </div>
+    <div v-else class="coreact">
+      <UiButton variant="primary" :busy="props.busyId === 'agh-for-mawg'" :disabled="!!props.busyId" @click="install">Установить</UiButton>
+      <UiHint text="или строкой в таблице зависимостей выше" />
     </div>
     <label class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
     <div class="access">

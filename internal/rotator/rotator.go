@@ -145,30 +145,39 @@ func (e *Engine) Cascade() *cascade.Manager { return e.casc }
 
 // AghStatus - состояние независимого поллера AdGuard Home.
 func (e *Engine) AghStatus() AghStatus {
-	if e.aghW == nil { return AghStatus{} }
+	if e.aghW == nil {
+		return AghStatus{}
+	}
 	return e.aghW.status()
 }
 
-
 // AghManualStop latches a user-requested stop against automatic supervision.
 func (e *Engine) AghManualStop() {
-	if e.aghW != nil { e.aghW.markManuallyStopped() }
+	if e.aghW != nil {
+		e.aghW.markManuallyStopped()
+	}
 }
 
 // AghManualStart allows supervision again after an explicit successful start.
 func (e *Engine) AghManualStart() {
-	if e.aghW != nil { e.aghW.allowManualStart() }
+	if e.aghW != nil {
+		e.aghW.allowManualStart()
+	}
 }
 
 // AghManuallyStopped reports whether the collector was stopped by the user.
 func (e *Engine) AghManuallyStopped() bool {
-	if e.aghW == nil { return false }
+	if e.aghW == nil {
+		return false
+	}
 	return e.aghW.status().ManuallyStopped
 }
 
 // AghTeardown снимает только правила, принадлежащие источнику AGH.
 func (e *Engine) AghTeardown() {
-	if e.aghW != nil { e.aghW.teardown() }
+	if e.aghW != nil {
+		e.aghW.teardown()
+	}
 }
 
 // SniqStatus - снимок поллера sniq для карточки «Система».

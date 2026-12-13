@@ -579,10 +579,10 @@ type Settings struct {
 	SniqURL     string `json:"sniqUrl,omitempty"`
 	SniqToken   string `json:"sniqToken,omitempty"`
 	// Agh* - независимый источник DNS-ответов AdGuard Home.
-	AghEnabled bool   `json:"aghEnabled,omitempty"`
-	AghURL       string `json:"aghUrl,omitempty"` // collector API URL on router
+	AghEnabled   bool   `json:"aghEnabled,omitempty"`
+	AghURL       string `json:"aghUrl,omitempty"`       // collector API URL on router
 	AghSourceURL string `json:"aghSourceUrl,omitempty"` // AdGuard Home querylog URL
-	AghToken     string `json:"aghToken,omitempty"` // base64(username:password) for AGH Basic auth
+	AghToken     string `json:"aghToken,omitempty"`     // base64(username:password) for AGH Basic auth
 }
 
 // DnsHost - запись своего списка локальных имён (Settings.DnsHosts).
@@ -683,8 +683,12 @@ func (s Settings) WithDefaults() Settings {
 	if out.SniqURL == "" {
 		out.SniqURL = "http://127.0.0.1:8096"
 	}
-	if out.AghURL == "" { out.AghURL = "http://127.0.0.1:8097" }
-	if out.AghSourceURL == "" { out.AghSourceURL = "http://192.168.1.2:3000/control/querylog?limit=1000" }
+	if out.AghURL == "" {
+		out.AghURL = "http://127.0.0.1:8097"
+	}
+	if out.AghSourceURL == "" {
+		out.AghSourceURL = "http://192.168.1.2:3000/control/querylog?limit=1000"
+	}
 	return out
 }
 

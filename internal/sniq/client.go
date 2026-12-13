@@ -5,8 +5,8 @@ package sniq
 // Регулярки движок не умеет сознательно - имена к mawg, матчит он сам.
 
 import (
-	"context"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"

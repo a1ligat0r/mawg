@@ -55,7 +55,7 @@ func (s *Server) systemCheck() provision.Result {
 		res.Items = append(res.Items, provision.Item{
 			ID: "agh-for-mawg", Title: "AGH-коллектор agh-for-mawg", Installed: false,
 			Action: "agh-for-mawg", ActionLabel: "установить",
-			Note: "читает DNS-журнал AdGuard Home и передаёт адреса в MagiTrickle",
+			Note:    "читает DNS-журнал AdGuard Home и передаёт адреса в MagiTrickle",
 			Confirm: "Коллектор скачивается из GitHub Releases, проверяется тест-запуском и устанавливается системной службой с автозапуском. Сам AdGuard Home не изменяется.",
 		})
 	}
@@ -75,7 +75,7 @@ func (s *Server) systemCheck() provision.Result {
 		res.Items = append(res.Items, provision.Item{
 			ID: "sniq", Title: "SNI-помощник sniq", Installed: false,
 			Action: "sniq", ActionLabel: "установить",
-			Note: "доменные группы ловят адреса мимо DNS (ручной DNS, DoH, кэш)",
+			Note:    "доменные группы ловят адреса мимо DNS (ручной DNS, DoH, кэш)",
 			Confirm: "Пассивный сниффер SNI (один небольшой бинарь, ~1 МБ) скачивается из релиза на GitHub, проверяется тест-запуском и ставится сервисом с автозапуском. Таблица имён живёт только в оперативной памяти с жёстким потолком, на флешку ничего не пишется.",
 		})
 	}

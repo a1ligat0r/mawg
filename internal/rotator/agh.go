@@ -96,11 +96,11 @@ func (w *aghWorker) loop(ctx context.Context) {
 
 // Status - снимок для карточки «Система».
 type AghStatus struct {
-	Enabled   bool           `json:"enabled"`
-	Healthy   bool           `json:"healthy"`
-	LastError string         `json:"lastError,omitempty"`
-	LastOK    string         `json:"lastOk,omitempty"`
-	Groups    map[string]int `json:"groups"`
+	Enabled         bool           `json:"enabled"`
+	Healthy         bool           `json:"healthy"`
+	LastError       string         `json:"lastError,omitempty"`
+	LastOK          string         `json:"lastOk,omitempty"`
+	Groups          map[string]int `json:"groups"`
 	Total           int            `json:"total"`
 	ManuallyStopped bool           `json:"manuallyStopped"`
 }
@@ -109,10 +109,10 @@ func (w *aghWorker) status() AghStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	st := AghStatus{
-		Enabled:   w.enabled,
-		Healthy:   w.fails == 0 && !w.lastOK.IsZero(),
-		LastError: w.lastErr,
-		Groups:    w.learned.Counts(),
+		Enabled:         w.enabled,
+		Healthy:         w.fails == 0 && !w.lastOK.IsZero(),
+		LastError:       w.lastErr,
+		Groups:          w.learned.Counts(),
 		Total:           w.learned.Total(),
 		ManuallyStopped: w.manuallyStopped,
 	}
@@ -165,8 +165,8 @@ func (w *aghWorker) tick(ctx context.Context) {
 	w.poll(ctx)
 }
 
-	// supervise restarts only unexpectedly failed daemons. A manual stop is
-	// sticky until the user explicitly starts or restarts the collector.
+// supervise restarts only unexpectedly failed daemons. A manual stop is
+// sticky until the user explicitly starts or restarts the collector.
 func (w *aghWorker) supervise(ctx context.Context, fails int) {
 	if fails < aghSickTicks {
 		return
@@ -202,7 +202,6 @@ func (w *aghWorker) supervise(ctx context.Context, fails int) {
 	w.store.LogEvent("agh", "supervise", "демон не отвечал, перезапущен надзором mawg")
 }
 
-
 // markManuallyStopped prevents the health supervisor from undoing a user stop.
 func (w *aghWorker) markManuallyStopped() {
 	w.mu.Lock()
@@ -217,7 +216,6 @@ func (w *aghWorker) allowManualStart() {
 	w.fails = 0
 	w.mu.Unlock()
 }
-
 
 // aghExcludedSubnets returns enabled, broad IPv4 subnet rules. /31 and /32
 // are intentionally ignored: they are host/small-link routes, not large

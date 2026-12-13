@@ -25,7 +25,10 @@ func aghStands(t *testing.T) (aghURL, mtURL string, mtState *[]magitrickle.Group
 		case "/healthz":
 			w.Write([]byte("ok\n"))
 		case "/api/v1/exclude-subnets":
-			if r.Method != http.MethodPut { http.NotFound(w, r); return }
+			if r.Method != http.MethodPut {
+				http.NotFound(w, r)
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 		case "/api/v1/dump":
 			s := seq.Add(1)
@@ -301,7 +304,6 @@ func TestAghWorkerURLChangeResets(t *testing.T) {
 		t.Fatal("managed-правила сняты после пересборки")
 	}
 }
-
 
 // A manual stop must suppress supervisor restarts until an explicit start.
 func TestAghWorkerManualStopBlocksSupervision(t *testing.T) {

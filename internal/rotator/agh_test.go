@@ -3,9 +3,11 @@ package rotator
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,36 +17,77 @@ import (
 	"mawg/internal/store"
 )
 
-// стенд: agh-демон с нарастающей таблицей + MT с одной доменной группой
-func aghStands(t *testing.T) (aghURL, mtURL string, mtState *[]magitrickle.Group, puts *int32) {
+type aghRow struct {
+	name, ip string
+	at       time.Time
+}
+
+// aghLog - журнал AdGuard Home: новые записи первыми, limit/older_than.
+type aghLog struct {
+	mu   sync.Mutex
+	rows []aghRow
+	fail atomic.Bool
+}
+
+func (l *aghLog) set(rows ...aghRow) {
+	l.mu.Lock()
+	l.rows = rows
+	l.mu.Unlock()
+}
+
+func (l *aghLog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/control/querylog" {
+		http.NotFound(w, r)
+		return
+	}
+	if l.fail.Load() {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	var older time.Time
+	if v := r.URL.Query().Get("older_than"); v != "" {
+		older, _ = time.Parse(time.RFC3339Nano, v)
+	}
+	l.mu.Lock()
+	rows := append([]aghRow(nil), l.rows...)
+	l.mu.Unlock()
+	for i := 0; i < len(rows); i++ { // новые первыми
+		for j := i + 1; j < len(rows); j++ {
+			if rows[j].at.After(rows[i].at) {
+				rows[i], rows[j] = rows[j], rows[i]
+			}
+		}
+	}
+	var data []map[string]any
+	for _, row := range rows {
+		if !older.IsZero() && !row.at.Before(older) {
+			continue
+		}
+		if len(data) == 1000 {
+			break
+		}
+		data = append(data, map[string]any{
+			"time": row.at.UTC().Format(time.RFC3339Nano), "reason": "NotFilteredNotFound",
+			"question": map[string]any{"name": row.name, "type": "A", "class": "IN"},
+			"answer":   []map[string]any{{"type": "A", "value": row.ip, "ttl": 60}},
+		})
+	}
+	json.NewEncoder(w).Encode(map[string]any{"data": data, "oldest": ""})
+}
+
+func newAghLog(t *testing.T, rows ...aghRow) (*aghLog, string) {
+	t.Helper()
+	l := &aghLog{}
+	l.set(rows...)
+	srv := httptest.NewServer(l)
+	t.Cleanup(srv.Close)
+	return l, srv.URL
+}
+
+// MT с одной доменной группой example.com
+func mtStand(t *testing.T) (mtURL string, mtState *[]magitrickle.Group, puts *int32) {
 	t.Helper()
 	magitrickle.SetShadowStorage(nil, nil)
-	var seq atomic.Uint64
-	aghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/healthz":
-			w.Write([]byte("ok\n"))
-		case "/api/v1/exclude-subnets":
-			if r.Method != http.MethodPut { http.NotFound(w, r); return }
-			w.WriteHeader(http.StatusOK)
-		case "/api/v1/dump":
-			s := seq.Add(1)
-			entries := []map[string]any{
-				{"name": "a.example.com", "ip": "1.2.3.4", "cidr": "1.2.3.4/32", "family": 4, "last_seen": time.Now().Unix()},
-			}
-			if s > 1 {
-				entries = append(entries,
-					map[string]any{"name": "other.net", "ip": "5.6.7.8", "cidr": "5.6.7.8/32", "family": 4, "last_seen": time.Now().Unix()})
-			}
-			json.NewEncoder(w).Encode(map[string]any{
-				"epoch": 1, "seq": s, "full": r.URL.Query().Get("since") == "0", "entries": entries,
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(aghSrv.Close)
-
 	state := &[]magitrickle.Group{{
 		ID: "g1", Name: "сервис", Interface: "wg0", Enable: true,
 		Rules: []magitrickle.Rule{
@@ -75,7 +118,7 @@ func aghStands(t *testing.T) (aghURL, mtURL string, mtState *[]magitrickle.Group
 		}
 	}))
 	t.Cleanup(mt.Close)
-	return aghSrv.URL, mt.URL, state, &putCount
+	return mt.URL, state, &putCount
 }
 
 func newTestAghWorker(t *testing.T, aghURL, mtURL string) (*aghWorker, *store.Store) {
@@ -84,7 +127,7 @@ func newTestAghWorker(t *testing.T, aghURL, mtURL string) (*aghWorker, *store.St
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetAghSettings(true, aghURL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
+	if err := st.SetAghSettings(true, aghURL, ""); err != nil {
 		t.Fatal(err)
 	}
 	mtClient := magitrickle.New(mtURL)
@@ -102,44 +145,53 @@ func aghManagedRules(g magitrickle.Group) []string {
 	return out
 }
 
+func eventsOf(st *store.Store, kind string) (n int) {
+	for _, e := range st.Events() {
+		if e.Pool == "agh" && e.Kind == kind {
+			n++
+		}
+	}
+	return
+}
+
 func TestAghWorkerLearnsAndSyncs(t *testing.T) {
-	aghURL, mtURL, state, puts := aghStands(t)
+	now := time.Now()
+	_, aghURL := newAghLog(t,
+		aghRow{"a.example.com", "93.184.216.34", now.Add(-time.Minute)},
+		aghRow{"other.net", "151.101.1.1", now.Add(-time.Minute)},
+	)
+	mtURL, state, puts := mtStand(t)
 	w, st := newTestAghWorker(t, aghURL, mtURL)
 	ctx := context.Background()
 
 	w.tick(ctx)
 
 	snap := w.learned.Snapshot()
-	if len(snap["g1"]) != 1 || snap["g1"][0] != "1.2.3.4/32" {
+	if len(snap["g1"]) != 1 || snap["g1"][0] != "93.184.216.34/32" {
 		t.Fatalf("выучено: %v", snap)
 	}
-	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "1.2.3.4/32" {
-		t.Fatalf("managed в MT: %v", got)
+	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "93.184.216.34/32" {
+		t.Fatalf("managed в MT: %v (other.net не матчится)", got)
 	}
-	// other.net не матчится - второго адреса быть не должно
-	if got := aghManagedRules((*state)[0]); len(got) != 1 {
-		t.Fatalf("лишний адрес: %v", got)
-	}
-	stops := atomic.LoadInt32(puts)
-	if stops != 1 {
-		t.Fatalf("PUT count: %d", stops)
+	if n := atomic.LoadInt32(puts); n != 1 {
+		t.Fatalf("PUT count: %d", n)
 	}
 	status := w.status()
 	if !status.Healthy || !status.Enabled || status.Total != 1 || status.Groups["g1"] != 1 {
 		t.Fatalf("status: %+v", status)
 	}
-
-	// второй тик: other.net появился в дельте, но не в правилах группы - без записи
-	w.tick(ctx)
-	if got := aghManagedRules((*state)[0]); len(got) != 1 {
-		t.Fatalf("после второго тика: %v", got)
+	if status.Stats == nil || status.Stats.PollOK != 1 || status.Stats.Names != 2 {
+		t.Fatalf("stats: %+v", status.Stats)
 	}
+
+	// второй тик - те же данные, записи в MT нет
+	w.tick(ctx)
 	if atomic.LoadInt32(puts) != 1 {
 		t.Fatalf("лишний PUT: %d", atomic.LoadInt32(puts))
 	}
 
 	// выключение - демонтаж
-	if err := st.SetAghSettings(false, aghURL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
+	if err := st.SetAghSettings(false, aghURL, ""); err != nil {
 		t.Fatal(err)
 	}
 	w.tick(ctx)
@@ -151,30 +203,26 @@ func TestAghWorkerLearnsAndSyncs(t *testing.T) {
 	}
 }
 
-// кейс владельца 09.12: правило выключили - выученный по нему адрес
-// должен уйти из группы следующим тиком ( окно антиспама надо перевести),
-// а не суточным age-out
+// кейс владельца 09.12: правило выключили - выученный по нему адрес должен
+// уйти из группы следующим тиком (окно антиспама переводим), а не суточным
+// age-out
 func TestAghWorkerRuleDisabledDropsAddress(t *testing.T) {
-	aghURL, mtURL, state, _ := aghStands(t)
+	_, aghURL := newAghLog(t, aghRow{"a.example.com", "93.184.216.34", time.Now().Add(-time.Minute)})
+	mtURL, state, _ := mtStand(t)
 	w, _ := newTestAghWorker(t, aghURL, mtURL)
 	ctx := context.Background()
 
 	w.tick(ctx)
-	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "1.2.3.4/32" {
+	if got := aghManagedRules((*state)[0]); len(got) != 1 {
 		t.Fatalf("выучено и записано: %v", got)
 	}
-
-	// выключаем единственное доменное правило группы (regex вне stdlib
-	// в матчинге не участвует) - матчер пустеет
 	(*state)[0].Rules[0].Enable = false
-	// окно антиспама: переводишь часы за 2 минуты
 	base := time.Now()
 	w.mu.Lock()
 	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
 	w.mu.Unlock()
 
 	w.tick(ctx)
-
 	if got := aghManagedRules((*state)[0]); len(got) != 0 {
 		t.Fatalf("выключенное правило: адреса должны сняться, остались %v", got)
 	}
@@ -183,66 +231,55 @@ func TestAghWorkerRuleDisabledDropsAddress(t *testing.T) {
 	}
 }
 
-func TestAghWorkerSickSupervision(t *testing.T) {
-	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(dead.Close)
-	_, mtURL, state, _ := aghStands(t)
-	(*state)[0].Rules = append((*state)[0].Rules, magitrickle.Rule{
-		ID: "sn", Type: "subnet", Rule: "1.2.3.4/32", Name: "agh", Enable: true,
-	})
-	w, _ := newTestAghWorker(t, dead.URL, mtURL)
+// Недоступность AGH - не повод сносить маршруты: правила остаются, статус
+// честно показывает болезнь, в журнале событий только смена состояния.
+func TestAghWorkerOutageKeepsRules(t *testing.T) {
+	l, aghURL := newAghLog(t, aghRow{"a.example.com", "93.184.216.34", time.Now().Add(-time.Minute)})
+	mtURL, state, puts := mtStand(t)
+	w, st := newTestAghWorker(t, aghURL, mtURL)
 	ctx := context.Background()
-
-	var restarts int32
-	w.Restart = func(ctx context.Context) error { atomic.AddInt32(&restarts, 1); return nil }
-	w.BinPresent = func() bool { return true }
-
 	w.tick(ctx)
-	w.tick(ctx)
-	if atomic.LoadInt32(&restarts) != 0 {
-		t.Fatal("рано рестартовать")
+	if len(aghManagedRules((*state)[0])) != 1 {
+		t.Fatal("не выучено")
 	}
-	w.tick(ctx) // третий больной тик - рестарт
-	if atomic.LoadInt32(&restarts) != 1 {
-		t.Fatalf("рестарты: %d", atomic.LoadInt32(&restarts))
-	}
-	if w.status().Healthy {
-		t.Fatal("болезнь видна в статусе")
-	}
-	// бюджет: ещё три больных тика - второй рестарт, дальше окно ещё позволяет,
-	// но не бесконечно: 6 в час
-	for i := 0; i < 9; i++ {
+
+	l.fail.Store(true)
+	for i := 0; i < 5; i++ {
 		w.tick(ctx)
 	}
-	if n := atomic.LoadInt32(&restarts); n > aghRestartCap {
-		t.Fatalf("бюджет превышен: %d", n)
+	s := w.status()
+	if s.Healthy || s.LastError == "" {
+		t.Fatalf("болезнь должна быть видна: %+v", s)
 	}
-	// выключенная интеграция не рестартует
-	if err := w.store.SetAghSettings(false, dead.URL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
-		t.Fatal(err)
+	if len(aghManagedRules((*state)[0])) != 1 || atomic.LoadInt32(puts) != 1 {
+		t.Fatal("сбой AGH не должен трогать правила в MT")
 	}
-	before := atomic.LoadInt32(&restarts)
-	for i := 0; i < 6; i++ {
-		w.tick(ctx)
+	if n := eventsOf(st, "poll"); n != 1 {
+		t.Fatalf("в журнал - одно событие о сбое, не по событию на тик: %d", n)
 	}
-	if atomic.LoadInt32(&restarts) != before {
-		t.Fatal("выключенный agh не рестартуем")
+
+	l.fail.Store(false)
+	w.tick(ctx)
+	if s := w.status(); !s.Healthy || s.LastError != "" {
+		t.Fatalf("после восстановления: %+v", s)
+	}
+	if n := eventsOf(st, "poll"); n != 2 {
+		t.Fatalf("сбой + восстановление = 2 события, а %d", n)
 	}
 }
 
 func TestAghWorkerStartsDisabledAndDemounts(t *testing.T) {
-	aghURL, mtURL, state, _ := aghStands(t)
+	_, aghURL := newAghLog(t)
+	mtURL, state, _ := mtStand(t)
 	// managed-правила остались с прошлого прогона, интеграция выключена
 	(*state)[0].Rules = append((*state)[0].Rules, magitrickle.Rule{
-		ID: "sn", Type: "subnet", Rule: "1.2.3.4/32", Name: "agh", Enable: true,
+		ID: "sn", Type: "subnet", Rule: "93.184.216.34/32", Name: "agh", Enable: true,
 	})
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetAghSettings(false, aghURL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
+	if err := st.SetAghSettings(false, aghURL, ""); err != nil {
 		t.Fatal(err)
 	}
 	mtClient := magitrickle.New(mtURL)
@@ -252,7 +289,6 @@ func TestAghWorkerStartsDisabledAndDemounts(t *testing.T) {
 	if got := aghManagedRules((*state)[0]); len(got) != 0 {
 		t.Fatalf("старт при выключенной интеграции должен дотянуть демонтаж: %v", got)
 	}
-	// повторные тики не дёргают демонтаж зря
 	w.tick(context.Background())
 	if got := aghManagedRules((*state)[0]); len(got) != 0 {
 		t.Fatalf("демонтаж не должен возвращаться: %v", got)
@@ -260,41 +296,26 @@ func TestAghWorkerStartsDisabledAndDemounts(t *testing.T) {
 }
 
 func TestAghWorkerURLChangeResets(t *testing.T) {
-	aghURL, mtURL, state, _ := aghStands(t)
-	// второй живой agh с пустой таблицей и другой эпохой
-	var empty atomic.Int64
-	agh2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/healthz":
-			w.Write([]byte("ok\n"))
-		case "/api/v1/dump":
-			json.NewEncoder(w).Encode(map[string]any{
-				"epoch": 9, "seq": empty.Add(1), "full": true, "entries": []map[string]any{},
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(agh2.Close)
-
+	_, aghURL := newAghLog(t, aghRow{"a.example.com", "93.184.216.34", time.Now().Add(-time.Minute)})
+	_, agh2URL := newAghLog(t) // второй AGH с пустым журналом
+	mtURL, state, _ := mtStand(t)
 	w, st := newTestAghWorker(t, aghURL, mtURL)
 	ctx := context.Background()
 	w.tick(ctx)
 	if len(aghManagedRules((*state)[0])) != 1 {
 		t.Fatal("научился")
 	}
-	// окно антиспама: переводим часы за 2 минуты
 	base := time.Now()
 	w.mu.Lock()
 	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
 	w.mu.Unlock()
-	// смена адреса - курсор сброшен, выученное пересобрано с нуля (пусто)
-	if err := st.SetAghSettings(true, agh2.URL, "http://agh.test/control/querylog?limit=1000", ""); err != nil {
+
+	// смена адреса - таблица, курсор и выученное пересобраны с нуля (пусто)
+	if err := st.SetAghSettings(true, agh2URL, ""); err != nil {
 		t.Fatal(err)
 	}
 	w.tick(ctx)
-	snap := w.learned.Snapshot()
-	if len(snap["g1"]) != 0 {
+	if snap := w.learned.Snapshot(); len(snap["g1"]) != 0 {
 		t.Fatalf("после смены адреса: %v", snap)
 	}
 	if len(aghManagedRules((*state)[0])) != 0 {
@@ -302,56 +323,86 @@ func TestAghWorkerURLChangeResets(t *testing.T) {
 	}
 }
 
-
-// A manual stop must suppress supervisor restarts until an explicit start.
-func TestAghWorkerManualStopBlocksSupervision(t *testing.T) {
-	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(dead.Close)
-	_, mtURL, _, _ := aghStands(t)
-	w, _ := newTestAghWorker(t, dead.URL, mtURL)
-	var restarts int32
-	w.Restart = func(ctx context.Context) error { atomic.AddInt32(&restarts, 1); return nil }
-	w.BinPresent = func() bool { return true }
-
-	w.markManuallyStopped()
-	for i := 0; i < aghSickTicks*3; i++ {
-		w.tick(context.Background())
-	}
-	if got := atomic.LoadInt32(&restarts); got != 0 {
-		t.Fatalf("ручная остановка не должна запускать надзорный рестарт: %d", got)
-	}
-	if !w.status().ManuallyStopped {
-		t.Fatal("статус должен показывать ручную остановку")
-	}
-
-	w.allowManualStart()
-	for i := 0; i < aghSickTicks; i++ {
-		w.tick(context.Background())
-	}
-	if got := atomic.LoadInt32(&restarts); got != 1 {
-		t.Fatalf("после явного старта надзор должен снова работать, рестарты: %d", got)
-	}
-	if w.status().ManuallyStopped {
-		t.Fatal("флаг ручной остановки должен сброситься")
+// Адрес, накрытый подсетью пользователя в этой же группе, отдельным /32 не
+// пишем; в чужой группе подсеть ничего не решает.
+func TestAghWorkerSkipsAddressCoveredByUserSubnet(t *testing.T) {
+	now := time.Now()
+	_, aghURL := newAghLog(t,
+		aghRow{"a.example.com", "93.184.216.34", now.Add(-time.Minute)},
+		aghRow{"b.example.com", "151.101.1.1", now.Add(-time.Minute)},
+	)
+	mtURL, state, _ := mtStand(t)
+	(*state)[0].Rules = append((*state)[0].Rules,
+		magitrickle.Rule{ID: "u1", Type: "subnet", Rule: "93.184.216.0/24", Enable: true},
+		magitrickle.Rule{ID: "u2", Type: "subnet", Rule: "151.101.0.0/16", Enable: false}, // выключено - не накрывает
+	)
+	w, _ := newTestAghWorker(t, aghURL, mtURL)
+	w.tick(context.Background())
+	got := aghManagedRules((*state)[0])
+	if len(got) != 1 || got[0] != "151.101.1.1/32" {
+		t.Fatalf("managed: %v", got)
 	}
 }
 
-func TestAghExcludedSubnetsUsesOnlyEnabledBroadUserRules(t *testing.T) {
-	groups := []magitrickle.Group{
-		{ID: "on", Enable: true, Rules: []magitrickle.Rule{
-			{Type: "subnet", Rule: "10.44.112.0/22", Enable: true},
-			{Type: "subnet", Rule: "198.51.100.1/32", Enable: true},
-			{Type: "subnet", Rule: "192.0.2.0/24", Enable: false},
-			{Type: "subnet", Rule: "10.0.0.0/8", Name: cascade.AghRuleName, Enable: true},
-		}},
-		{ID: "off", Enable: false, Rules: []magitrickle.Rule{
-			{Type: "subnet", Rule: "172.16.0.0/12", Enable: true},
-		}},
+// Потолок группы (256) оставляет самые свежие адреса и не дёргает набор
+// между тиками: без изменений в DNS записей в MT нет.
+func TestAghWorkerGroupCapKeepsNewestAndIsStable(t *testing.T) {
+	now := time.Now()
+	var rows []aghRow
+	for i := 0; i < 300; i++ {
+		rows = append(rows, aghRow{
+			fmt.Sprintf("v%d.example.com", i), fmt.Sprintf("20.%d.%d.1", i/250, i%250),
+			now.Add(-time.Duration(300-i) * time.Minute / 2),
+		})
 	}
-	got := aghExcludedSubnets(groups)
-	if len(got) != 1 || got[0] != "10.44.112.0/22" {
-		t.Fatalf("excluded subnets = %v", got)
+	_, aghURL := newAghLog(t, rows...)
+	mtURL, state, puts := mtStand(t)
+	w, _ := newTestAghWorker(t, aghURL, mtURL)
+	ctx := context.Background()
+
+	w.tick(ctx)
+	got := aghManagedRules((*state)[0])
+	if len(got) != 256 {
+		t.Fatalf("потолок группы: %d", len(got))
 	}
+	set := map[string]bool{}
+	for _, c := range got {
+		set[c] = true
+	}
+	if !set["20.1.49.1/32"] { // i=299 - самый свежий
+		t.Fatal("самый свежий адрес вытеснен")
+	}
+	if set["20.0.0.1/32"] { // i=0 - самый давний
+		t.Fatal("самый давний адрес должен был уйти")
+	}
+	for i := 0; i < 4; i++ {
+		w.tick(ctx)
+	}
+	if n := atomic.LoadInt32(puts); n != 1 {
+		t.Fatalf("набор над потолком дёргается между тиками: PUT %d", n)
+	}
+}
+
+func TestAghWorkerBadSettingsReportedNotPolled(t *testing.T) {
+	mtURL, _, _ := mtStand(t)
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAghSettings(true, "", ""); err == nil {
+		t.Fatal("включить без адреса нельзя")
+	}
+	if err := st.SetAghSettings(true, "http://192.168.1.2:3000/control/querylog?limit=1000", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, url, _ := st.AghSettings(); url != "http://192.168.1.2:3000" {
+		t.Fatalf("адрес приводится к базовому: %q", url)
+	}
+	if err := st.SetAghSettings(true, "http://x", "не-base64"); err == nil {
+		t.Fatal("битые учётные данные должны отвергаться")
+	}
+	mtClient := magitrickle.New(mtURL)
+	w := newAghWorker(st, mtClient, cascade.New(st, mtClient))
+	w.Kick()
+	w.Kick() // повторный kick не блокирует
 }

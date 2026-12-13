@@ -145,30 +145,18 @@ func (e *Engine) Cascade() *cascade.Manager { return e.casc }
 
 // AghStatus - состояние независимого поллера AdGuard Home.
 func (e *Engine) AghStatus() AghStatus {
-	if e.aghW == nil { return AghStatus{} }
+	if e.aghW == nil {
+		return AghStatus{}
+	}
 	return e.aghW.status()
 }
 
-
-// AghManualStop latches a user-requested stop against automatic supervision.
-func (e *Engine) AghManualStop() {
-	if e.aghW != nil { e.aghW.markManuallyStopped() }
-}
-
-// AghManualStart allows supervision again after an explicit successful start.
-func (e *Engine) AghManualStart() {
-	if e.aghW != nil { e.aghW.allowManualStart() }
-}
-
-// AghManuallyStopped reports whether the collector was stopped by the user.
-func (e *Engine) AghManuallyStopped() bool {
-	if e.aghW == nil { return false }
-	return e.aghW.status().ManuallyStopped
-}
-
-// AghTeardown снимает только правила, принадлежащие источнику AGH.
-func (e *Engine) AghTeardown() {
-	if e.aghW != nil { e.aghW.teardown() }
+// AghKick просит поллер AdGuard Home опросить журнал сейчас (после смены
+// настроек); не блокирует.
+func (e *Engine) AghKick() {
+	if e.aghW != nil {
+		e.aghW.Kick()
+	}
 }
 
 // SniqStatus - снимок поллера sniq для карточки «Система».
@@ -191,14 +179,6 @@ func (e *Engine) SetSniqSupervisor(restart func(ctx context.Context) error, binP
 	if e.sniqW != nil {
 		e.sniqW.Restart = restart
 		e.sniqW.BinPresent = binPresent
-	}
-}
-
-// SetAghSupervisor - надзор за отдельным демоном AdGuard Home collector.
-func (e *Engine) SetAghSupervisor(restart func(ctx context.Context) error, binPresent func() bool) {
-	if e.aghW != nil {
-		e.aghW.Restart = restart
-		e.aghW.BinPresent = binPresent
 	}
 }
 

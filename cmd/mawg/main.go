@@ -16,7 +16,6 @@ import (
 	"strings"
 	"syscall"
 
-	"mawg/internal/agh"
 	"mawg/internal/auth"
 	"mawg/internal/magitrickle"
 	"mawg/internal/platform"
@@ -334,12 +333,6 @@ func main() {
 	engine.SetSniqSupervisor(
 		func(ctx context.Context) error { return sniq.RestartService(sniqPaths, nil) },
 		func() bool { return sniq.Installed(sniqPaths) },
-	)
-	// AGH collector supervisor: отдельная служба и отдельный лимит рестартов.
-	aghPaths := agh.PathsFor(plat)
-	engine.SetAghSupervisor(
-		func(ctx context.Context) error { return agh.Service(aghPaths, "restart", nil) },
-		func() bool { return agh.Installed(aghPaths) },
 	)
 	engine.Start(ctx)
 

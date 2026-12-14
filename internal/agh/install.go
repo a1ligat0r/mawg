@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -115,19 +117,21 @@ func unpack(b []byte) (payload, error) {
 	}
 	return p, nil
 }
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 
 type InstallOptions struct {
 	Paths
 	Asset           ReleaseAsset
 	Archive         []byte
 	AghURL, AghAuth string
-	Fetch           FetchFn
-	Run             RunFn
+	// Port - порт локального API коллектора (0 - по умолчанию).
+	Port  int
+	Fetch FetchFn
+	Run   RunFn
 }
 type InstallResult struct {
 	Version string `json:"version"`
 	Log     string `json:"log"`
+	SHA256  string `json:"sha256"`
 }
 
 func (o InstallOptions) run(b string, a ...string) ([]byte, error) {
@@ -140,6 +144,10 @@ func Install(ctx context.Context, o InstallOptions) (InstallResult, error) {
 	var res InstallResult
 	if o.Bin == "" {
 		return res, fmt.Errorf("путь установки не задан")
+	}
+	if o.AghURL == "" {
+		// без адреса демон опрашивал бы случайный хост: ставим только настроенным
+		return res, fmt.Errorf("сначала укажите адрес AdGuard Home в настройках")
 	}
 	data := o.Archive
 	if len(data) == 0 {
@@ -165,6 +173,11 @@ func Install(ctx context.Context, o InstallOptions) (InstallResult, error) {
 		if e != nil {
 			return res, e
 		}
+	}
+	sum := sha256.Sum256(data)
+	res.SHA256 = hex.EncodeToString(sum[:])
+	if o.Asset.SHA256 != "" && !strings.EqualFold(o.Asset.SHA256, res.SHA256) {
+		return res, fmt.Errorf("контрольная сумма архива не совпала: ожидали %s, получили %s", o.Asset.SHA256, res.SHA256)
 	}
 	p, e := unpack(data)
 	if e != nil {
@@ -224,14 +237,8 @@ func Install(ctx context.Context, o InstallOptions) (InstallResult, error) {
 			return res, e
 		}
 	}
-	if o.AghURL != "" || o.AghAuth != "" {
-		if e = WriteAGHConfig(o.Paths, o.AghURL, o.AghAuth); e != nil {
-			return res, e
-		}
-	} else if _, e = os.Stat(o.Conf); os.IsNotExist(e) {
-		if e = WriteAGHConfig(o.Paths, "http://192.168.1.2:3000", ""); e != nil {
-			return res, e
-		}
+	if _, e = WriteConfig(o.Paths, Config{SourceURL: o.AghURL, Auth: o.AghAuth, Port: o.Port}); e != nil {
+		return res, e
 	}
 	if o.OpenWrt {
 		_, _ = o.run(o.InitScript, "enable")
@@ -242,26 +249,12 @@ func Install(ctx context.Context, o InstallOptions) (InstallResult, error) {
 	if e = os.MkdirAll(o.MarkerDir, 0755); e != nil {
 		return res, e
 	}
-	m, _ := json.Marshal(map[string]string{"version": res.Version, "tag": o.Asset.Name, "installed": time.Now().UTC().Format(time.RFC3339)})
+	m, _ := json.Marshal(map[string]string{"version": res.Version, "tag": o.Asset.Name, "sha256": res.SHA256, "installed": time.Now().UTC().Format(time.RFC3339)})
 	if e = os.WriteFile(filepath.Join(o.MarkerDir, marker), m, 0600); e != nil {
 		return res, e
 	}
 	res.Log = "Установлен бинарь; конфигурация AGH сохранена; служба запущена."
 	return res, nil
-}
-func WriteAGHConfig(p Paths, rawURL, auth string) error {
-	if rawURL == "" {
-		rawURL = "http://192.168.1.2:3000"
-	}
-	body := "AGH_URL=" + shellQuote(rawURL) + "\nAGH_AUTH=" + shellQuote(auth) + "\nAPI_PORT=8097\nINTERVAL=45\nTTL=86400\n"
-	if e := os.MkdirAll(filepath.Dir(p.Conf), 0755); e != nil {
-		return e
-	}
-	tmp := p.Conf + ".tmp"
-	if e := os.WriteFile(tmp, []byte(body), 0600); e != nil {
-		return e
-	}
-	return os.Rename(tmp, p.Conf)
 }
 func Service(p Paths, action string, run RunFn) error {
 	if run == nil {
@@ -288,4 +281,34 @@ func Uninstall(p Paths, run RunFn) error {
 	}
 	_ = os.Remove(p.MarkerDir)
 	return nil
+}
+
+// Marker - содержимое метки установки панелью (версия, имя и sha256 архива).
+type Marker struct {
+	Version string `json:"version"`
+	Tag     string `json:"tag"`
+	SHA256  string `json:"sha256"`
+}
+
+func ReadMarker(p Paths) Marker {
+	var m Marker
+	if b, e := os.ReadFile(filepath.Join(p.MarkerDir, marker)); e == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	return m
+}
+
+// UpdateAvailable - в релизе другая сборка, чем установленная. Сравнивается
+// sha256 архива: имя ассета у rolling-релиза «latest» не меняется никогда, по
+// нему обновление не обнаружить. Метка без sha256 (установка старой версией
+// панели) считается устаревшей.
+func UpdateAvailable(p Paths, asset ReleaseAsset) bool {
+	if !Installed(p) {
+		return false
+	}
+	m := ReadMarker(p)
+	if asset.SHA256 == "" {
+		return m.Tag != asset.Name // сумм в релизе нет - как раньше, по имени
+	}
+	return !strings.EqualFold(m.SHA256, asset.SHA256)
 }

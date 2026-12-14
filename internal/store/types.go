@@ -583,6 +583,9 @@ type Settings struct {
 	AghURL       string `json:"aghUrl,omitempty"`       // collector API URL on router
 	AghSourceURL string `json:"aghSourceUrl,omitempty"` // AdGuard Home querylog URL
 	AghToken     string `json:"aghToken,omitempty"`     // base64(username:password) for AGH Basic auth
+	// AghManualStop - пользователь остановил коллектор: надзор его не поднимает
+	// (хранится, чтобы перезапуск mawg не оживлял остановленное).
+	AghManualStop bool `json:"aghManualStop,omitempty"`
 }
 
 // DnsHost - запись своего списка локальных имён (Settings.DnsHosts).
@@ -685,9 +688,6 @@ func (s Settings) WithDefaults() Settings {
 	}
 	if out.AghURL == "" {
 		out.AghURL = "http://127.0.0.1:8097"
-	}
-	if out.AghSourceURL == "" {
-		out.AghSourceURL = "http://192.168.1.2:3000/control/querylog?limit=1000"
 	}
 	return out
 }

@@ -5,6 +5,7 @@ import (
 	"embed"
 	"sync"
 
+	"mawg/internal/agh"
 	"mawg/internal/auth"
 	"mawg/internal/cascade"
 	"mawg/internal/magitrickle"
@@ -18,18 +19,20 @@ import (
 var uiFS embed.FS
 
 type Server struct {
-	store      *store.Store
-	engine     *rotator.Engine
-	backend    platform.Backend
-	mt         *magitrickle.Client
-	version    string
-	auth       *auth.Auth
-	tunMu      sync.Mutex
-	mtCacheMu  sync.Mutex
-	mtCache    *mtSnapshot
+	// aghPathsOverride подменяет пути установки коллектора (тесты)
+	aghPathsOverride *agh.Paths
+	store            *store.Store
+	engine           *rotator.Engine
+	backend          platform.Backend
+	mt               *magitrickle.Client
+	version          string
+	auth             *auth.Auth
+	tunMu            sync.Mutex
+	mtCacheMu        sync.Mutex
+	mtCache          *mtSnapshot
 	// mtDraftMu - сериализация цикла «прочитать черновик - мутировать -
 	// записать» и применения черновика одним PUT (114-док).
-	mtDraftMu sync.Mutex
+	mtDraftMu  sync.Mutex
 	ifaceCache respCache
 	sysCache   respCache
 	sbSrcCache respCache // источники ядра sing-box: отдельный слот (respCache одно-тельный)
@@ -40,7 +43,7 @@ type Server struct {
 	// mawgUpPath - загруженный вручную бинарь mawg между фазами
 	// проверки и установки (selfupdate)
 	mawgUpPath string
-	IPGate  *auth.IPGate
+	IPGate     *auth.IPGate
 	// warpReg - регистратор Cloudflare WARP (генератор конфигов);
 	// nil = штатный клиент, подменяется в тестах.
 	warpReg *warp.Client

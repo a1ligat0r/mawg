@@ -3,9 +3,13 @@ package rotator
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -92,7 +96,9 @@ func newTestAghWorker(t *testing.T, aghURL, mtURL string) (*aghWorker, *store.St
 	}
 	mtClient := magitrickle.New(mtURL)
 	casc := cascade.New(st, mtClient)
-	return newAghWorker(st, mtClient, casc), st
+	w := newAghWorker(st, mtClient, casc)
+	w.BinPresent = func() bool { return true } // коллектор «установлен»
+	return w, st
 }
 
 func aghManagedRules(g magitrickle.Group) []string {
@@ -340,20 +346,272 @@ func TestAghWorkerManualStopBlocksSupervision(t *testing.T) {
 	}
 }
 
-func TestAghExcludedSubnetsUsesOnlyEnabledBroadUserRules(t *testing.T) {
-	groups := []magitrickle.Group{
-		{ID: "on", Enable: true, Rules: []magitrickle.Rule{
-			{Type: "subnet", Rule: "10.44.112.0/22", Enable: true},
-			{Type: "subnet", Rule: "198.51.100.1/32", Enable: true},
-			{Type: "subnet", Rule: "192.0.2.0/24", Enable: false},
-			{Type: "subnet", Rule: "10.0.0.0/8", Name: cascade.AghRuleName, Enable: true},
-		}},
-		{ID: "off", Enable: false, Rules: []magitrickle.Rule{
-			{Type: "subnet", Rule: "172.16.0.0/12", Enable: true},
-		}},
+// collector - управляемый стенд коллектора: полный дамп в заданном порядке,
+// счётчики запросов, тело последнего PUT фильтра.
+type collector struct {
+	mu          sync.Mutex
+	entries     []map[string]any
+	shuffle     bool
+	healthy     atomic.Bool
+	filterPuts  []string
+	filterCode  int
+	dumps       int32
+	shuffleSeed int64
+}
+
+func newCollector(t *testing.T) (*collector, string) {
+	t.Helper()
+	c := &collector{filterCode: 200}
+	c.healthy.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			if !c.healthy.Load() {
+				http.Error(w, "down", 503)
+				return
+			}
+			w.Write([]byte("ok\n"))
+		case "/api/v1/exclude-subnets":
+			b, _ := io.ReadAll(r.Body)
+			c.mu.Lock()
+			c.filterPuts = append(c.filterPuts, string(b))
+			code := c.filterCode
+			c.mu.Unlock()
+			w.WriteHeader(code)
+		case "/api/v1/dump":
+			atomic.AddInt32(&c.dumps, 1)
+			c.mu.Lock()
+			list := append([]map[string]any(nil), c.entries...)
+			if c.shuffle {
+				c.shuffleSeed++
+				rand.New(rand.NewSource(c.shuffleSeed)).Shuffle(len(list), func(i, j int) { list[i], list[j] = list[j], list[i] })
+			}
+			c.mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]any{"epoch": 1, "seq": 1, "full": true, "entries": list})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return c, srv.URL
+}
+
+func (c *collector) set(entries ...map[string]any) {
+	c.mu.Lock()
+	c.entries = entries
+	c.mu.Unlock()
+}
+
+func entry(name, ip string, seen int64) map[string]any {
+	return map[string]any{"name": name, "ip": ip, "cidr": ip + "/32", "family": 4, "last_seen": seen}
+}
+
+func TestAghWorkerNotInstalledStaysQuiet(t *testing.T) {
+	c, url := newCollector(t)
+	c.healthy.Store(false)
+	_, mtURL, _, _ := aghStands(t)
+	w, _ := newTestAghWorker(t, url, mtURL)
+	w.BinPresent = func() bool { return false }
+	var restarts int32
+	w.Restart = func(context.Context) error { atomic.AddInt32(&restarts, 1); return nil }
+	for i := 0; i < 6; i++ {
+		w.tick(context.Background())
 	}
-	got := aghExcludedSubnets(groups)
-	if len(got) != 1 || got[0] != "10.44.112.0/22" {
-		t.Fatalf("excluded subnets = %v", got)
+	if st := w.status(); st.LastError != "" || st.Healthy {
+		t.Fatalf("коллектор не установлен - никаких «демон не отвечает»: %+v", st)
+	}
+	if atomic.LoadInt32(&restarts) != 0 || atomic.LoadInt32(&c.dumps) != 0 {
+		t.Fatal("неустановленный коллектор не опрашиваем и не рестартуем")
+	}
+}
+
+// Прежние версии mawg заливали в коллектор подсети всех групп: он фильтровал
+// глобально. Теперь покрытие считается по группам в mawg, а старый фильтр
+// снимается один раз.
+func TestAghWorkerClearsLegacyFilterOnce(t *testing.T) {
+	c, url := newCollector(t)
+	c.set(entry("a.example.com", "93.184.216.34", time.Now().Unix()))
+	_, mtURL, _, _ := aghStands(t)
+	w, _ := newTestAghWorker(t, url, mtURL)
+	for i := 0; i < 3; i++ {
+		w.tick(context.Background())
+	}
+	c.mu.Lock()
+	puts := append([]string(nil), c.filterPuts...)
+	c.mu.Unlock()
+	if len(puts) != 1 || puts[0] != "" {
+		t.Fatalf("ждали один PUT с пустым списком, получили %q", puts)
+	}
+
+	// старый коллектор без эндпоинта: 404 - снимать нечего, больше не стучимся
+	c2, url2 := newCollector(t)
+	c2.filterCode = 404
+	_, mt2, _, _ := aghStands(t)
+	w2, _ := newTestAghWorker(t, url2, mt2)
+	for i := 0; i < 3; i++ {
+		w2.tick(context.Background())
+	}
+	c2.mu.Lock()
+	n := len(c2.filterPuts)
+	c2.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("404 - один запрос, а не по запросу на тик: %d", n)
+	}
+	if st := w2.status(); st.LastError != "" {
+		t.Fatalf("404 фильтра - не ошибка опроса: %q", st.LastError)
+	}
+}
+
+// Дамп полный и порядок строк в нём может меняться (коллектор удаляет просроченные
+// swap-ом). Выученное над потолком группы (256) не должно из-за этого дёргаться:
+// каждый дрейф - лишний PUT и пересборка правил в MagiTrickle.
+func TestAghWorkerGroupCapStableUnderReordering(t *testing.T) {
+	c, url := newCollector(t)
+	now := time.Now().Unix()
+	var list []map[string]any
+	for i := 0; i < 300; i++ {
+		list = append(list, entry(fmt.Sprintf("v%d.example.com", i), fmt.Sprintf("20.%d.%d.1", i/250, i%250), now-int64(300-i)*60))
+	}
+	c.set(list...)
+	c.shuffle = true
+	_, mtURL, state, puts := aghStands(t)
+	w, _ := newTestAghWorker(t, url, mtURL)
+	// часы переводятся за окно антиспама на каждом тике: иначе окно само
+	// скрывало бы дрейф набора, а тест ничего бы не доказывал
+	// (при случайном порядке строк неотсортированное выученное ошибается примерно в
+	// каждом седьмом тике, поэтому тиков много)
+	base := time.Now()
+	for i := 0; i < 60; i++ {
+		at := base.Add(time.Duration(i) * (aghSyncMinInterval + time.Second))
+		w.mu.Lock()
+		w.now = func() time.Time { return at }
+		w.mu.Unlock()
+		w.tick(context.Background())
+	}
+	got := aghManagedRules((*state)[0])
+	if len(got) != 256 {
+		t.Fatalf("потолок группы: %d", len(got))
+	}
+	set := map[string]bool{}
+	for _, g := range got {
+		set[g] = true
+	}
+	if !set["20.1.49.1/32"] || set["20.0.0.1/32"] {
+		t.Fatal("потолок должен оставлять самые свежие адреса")
+	}
+	if n := atomic.LoadInt32(puts); n != 1 {
+		t.Fatalf("набор дёргается при смене порядка строк дампа: PUT %d", n)
+	}
+}
+
+// Что коллектор забыл (TTL, вытеснение), уходит из группы после окна
+// антиспама, а не суточным age-out.
+func TestAghWorkerFullDumpRemovesForgotten(t *testing.T) {
+	c, url := newCollector(t)
+	now := time.Now().Unix()
+	c.set(entry("a.example.com", "93.184.216.34", now), entry("b.example.com", "93.184.216.35", now))
+	_, mtURL, state, _ := aghStands(t)
+	w, _ := newTestAghWorker(t, url, mtURL)
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 2 {
+		t.Fatalf("выучено: %v", got)
+	}
+	c.set(entry("a.example.com", "93.184.216.34", now))
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "93.184.216.34/32" {
+		t.Fatalf("забытый коллектором адрес должен уйти: %v", got)
+	}
+}
+
+// Адрес под подсетью пользователя в той же группе отдельным /32 не пишем;
+// подсеть чужой группы ничего не решает (домен из своей группы не должен
+// терять маршрут из-за чужой подсети).
+func TestAghWorkerCoveredByUserSubnetPerGroup(t *testing.T) {
+	c, url := newCollector(t)
+	now := time.Now().Unix()
+	c.set(entry("a.example.com", "93.184.216.34", now), entry("b.example.com", "151.101.1.1", now))
+	_, mtURL, state, _ := aghStands(t)
+	(*state)[0].Rules = append((*state)[0].Rules,
+		magitrickle.Rule{ID: "u1", Type: "subnet", Rule: "93.184.216.0/24", Enable: true},
+		magitrickle.Rule{ID: "u2", Type: "subnet", Rule: "151.101.0.0/16", Enable: false})
+	*state = append(*state, magitrickle.Group{ID: "g2", Name: "чужая", Interface: "wg1", Enable: true,
+		Rules: []magitrickle.Rule{{ID: "x1", Type: "subnet", Rule: "151.101.0.0/16", Enable: true}}})
+	w, _ := newTestAghWorker(t, url, mtURL)
+	w.tick(context.Background())
+	got := aghManagedRules((*state)[0])
+	if len(got) != 1 || got[0] != "151.101.1.1/32" {
+		t.Fatalf("g1: %v (93.184.216.34 накрыт своей подсетью, 151.101.1.1 - только чужой)", got)
+	}
+}
+
+// «Выключено» значит не работает: автозапуск роутера поднимает демон при
+// загрузке, и его гасит поллер (один раз до следующего включения).
+func TestAghWorkerDisabledStopsDaemonOnce(t *testing.T) {
+	c, url := newCollector(t)
+	_, mtURL, _, _ := aghStands(t)
+	w, st := newTestAghWorker(t, url, mtURL)
+	var stops int32
+	w.Stop = func(context.Context) error { atomic.AddInt32(&stops, 1); c.healthy.Store(false); return nil }
+	if err := st.SetAghSettings(false, url, "http://agh.test", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		w.tick(context.Background())
+	}
+	if n := atomic.LoadInt32(&stops); n != 1 {
+		t.Fatalf("демон выключенной интеграции гасится один раз: %d", n)
+	}
+	if st := w.status(); st.LastError != "" {
+		t.Fatalf("у выключенной интеграции нет ошибок: %q", st.LastError)
+	}
+	// пользователь запустил вручную - не мешаем
+	c.healthy.Store(true)
+	w.tick(context.Background())
+	if atomic.LoadInt32(&stops) != 1 {
+		t.Fatal("после ручного запуска повторно не гасим")
+	}
+	// включили и выключили снова - гасим снова
+	st.SetAghSettings(true, url, "http://agh.test", "")
+	w.tick(context.Background())
+	st.SetAghSettings(false, url, "http://agh.test", "")
+	w.tick(context.Background())
+	if atomic.LoadInt32(&stops) != 2 {
+		t.Fatalf("после нового выключения гасим снова: %d", atomic.LoadInt32(&stops))
+	}
+}
+
+// Ручная остановка хранится в настройках: рестарт mawg не оживляет коллектор,
+// который пользователь остановил.
+func TestAghManualStopSurvivesMawgRestart(t *testing.T) {
+	_, mtURL, _, _ := aghStands(t)
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAghSettings(true, "http://127.0.0.1:1", "http://agh.test", ""); err != nil {
+		t.Fatal(err)
+	}
+	mt := magitrickle.New(mtURL)
+	w := newAghWorker(st, mt, cascade.New(st, mt))
+	w.markManuallyStopped()
+
+	st2, err := store.Open(dir) // «перезапуск mawg»
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2 := newAghWorker(st2, mt, cascade.New(st2, mt))
+	var restarts int32
+	w2.Restart = func(context.Context) error { atomic.AddInt32(&restarts, 1); return nil }
+	w2.BinPresent = func() bool { return true }
+	for i := 0; i < aghSickTicks*3; i++ {
+		w2.tick(context.Background())
+	}
+	if atomic.LoadInt32(&restarts) != 0 || !w2.status().ManuallyStopped {
+		t.Fatalf("остановленный вручную коллектор не оживляем: рестартов %d", atomic.LoadInt32(&restarts))
 	}
 }

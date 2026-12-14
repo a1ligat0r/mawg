@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,22 +15,17 @@ import (
 	"mawg/internal/sniq"
 )
 
-func (s *Server) aghPaths() agh.Paths { return agh.PathsFor(s.backend.Name()) }
+func (s *Server) aghPaths() agh.Paths {
+	if s.aghPathsOverride != nil {
+		return *s.aghPathsOverride
+	}
+	return agh.PathsFor(s.backend.Name())
+}
 func (s *Server) aghClient() *sniq.Client {
 	_, url, _ := s.store.AghSettings()
 	return sniq.New(url, "")
 }
-func aghMarkerVersion(p agh.Paths) string {
-	b, e := os.ReadFile(filepath.Join(p.MarkerDir, ".installed-by-mawg"))
-	if e != nil {
-		return ""
-	}
-	var m map[string]string
-	if json.Unmarshal(b, &m) != nil {
-		return ""
-	}
-	return m["version"]
-}
+func aghMarkerVersion(p agh.Paths) string { return agh.ReadMarker(p).Version }
 func (s *Server) waitAghHealth(timeout time.Duration) bool {
 	c := s.aghClient()
 	deadline := time.Now().Add(timeout)
@@ -45,10 +38,10 @@ func (s *Server) waitAghHealth(timeout time.Duration) bool {
 	return false
 }
 
-// probeAdGuardHome checks the exact query-log API used by the collector.
-func (s *Server) probeAdGuardHome(ctx context.Context) (string, string) {
-	_, _, auth := s.store.AghSettings()
-	return probeAdGuardHomeURL(ctx, s.store.AghSourceURL(), auth)
+func (s *Server) aghPort() int {
+	_, u, _ := s.store.AghSettings()
+	port, _ := agh.PortFromCollectorURL(u)
+	return port
 }
 
 func probeAdGuardHomeURL(ctx context.Context, rawURL, auth string) (string, string) {
@@ -86,32 +79,76 @@ func probeAdGuardHomeURL(ctx context.Context, rawURL, auth string) (string, stri
 	}
 }
 
+// aghAuthUsername достаёт логин из сохранённых base64("логин:пароль").
+func aghAuthUsername(auth string) string {
+	raw, err := base64.StdEncoding.DecodeString(auth)
+	if err != nil {
+		return ""
+	}
+	if i := strings.IndexByte(string(raw), ':'); i >= 0 {
+		return string(raw[:i])
+	}
+	return ""
+}
+
+// aghCreds: пароль nil - оставить сохранённые данные, "" - очистить, иначе
+// собрать base64(логин:пароль); пустой логин берётся из сохранённых.
+func aghCreds(oldAuth, username string, password *string) (string, error) {
+	if password == nil {
+		return oldAuth, nil
+	}
+	if *password == "" {
+		return "", nil
+	}
+	user := username
+	if user == "" {
+		user = aghAuthUsername(oldAuth)
+	}
+	if user == "" {
+		return "", fmt.Errorf("укажите логин AdGuard Home")
+	}
+	return base64.StdEncoding.EncodeToString([]byte(user + ":" + *password)), nil
+}
+
+// getAghStatus не ходит в AdGuard Home сам: состояние опроса берётся из
+// счётчиков коллектора (он и есть тот, кто ходит). Явная проверка соединения -
+// POST /agh/check.
 func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
 	p := s.aghPaths()
 	enabled, collectorURL, auth := s.store.AghSettings()
-	sourceURL := s.store.AghSourceURL()
-	authUsername := ""
-	if raw, e := base64.StdEncoding.DecodeString(auth); e == nil {
-		if i := strings.IndexByte(string(raw), ':'); i >= 0 {
-			authUsername = string(raw[:i])
-		}
-	}
-	out := map[string]any{"installed": agh.Installed(p), "managed": agh.ManagedByMawg(p), "enabled": enabled, "url": collectorURL, "aghUrl": sourceURL, "authConfigured": auth != "", "authUsername": authUsername, "arch": aghAssetArch()}
-	connection, connectionError := s.probeAdGuardHome(r.Context())
-	out["aghConnection"] = connection
-	if connectionError != "" {
-		out["aghConnectionError"] = connectionError
+	out := map[string]any{
+		"installed": agh.Installed(p), "managed": agh.ManagedByMawg(p), "enabled": enabled,
+		"url": collectorURL, "aghUrl": s.store.AghSourceURL(), "authConfigured": auth != "",
+		"authUsername": aghAuthUsername(auth), "arch": aghAssetArch(),
 	}
 	c := s.aghClient()
-	healthy := c.Healthz(r.Context())
+	healthy := agh.Installed(p) && c.Healthz(r.Context())
 	out["healthy"] = healthy
 	version := aghMarkerVersion(p)
 	if healthy {
-		if v, e := c.Version(r.Context()); e == nil && v != "" {
-			version = v
+		if ct, e := agh.FetchContract(r.Context(), collectorURL); e == nil {
+			if ct.Version != "" {
+				version = ct.Version
+			}
+			out["apiLevel"] = ct.API
+			// старый коллектор работает, но без диагностики опроса и счётчиков пропусков
+			out["outdated"] = ct.API < agh.ContractAPI
 		}
-		if st, e := c.Stats(r.Context()); e == nil {
+		if st, e := agh.FetchStats(r.Context(), collectorURL); e == nil {
 			out["stats"] = st
+			switch {
+			case st.PollError != "":
+				state := "error"
+				if strings.Contains(st.PollError, "cannot connect") || strings.Contains(st.PollError, "did not answer") {
+					state = "disconnected"
+				}
+				out["aghConnection"] = state
+				out["aghConnectionError"] = agh.PollErrorRU(st.PollError)
+			case st.PollOK > 0:
+				out["aghConnection"] = "connected"
+			default:
+				out["aghConnection"] = "pending"
+			}
 		}
 	}
 	out["version"] = version
@@ -122,7 +159,7 @@ func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
 		st := s.engine.AghStatus()
 		out["learned"] = map[string]any{"groups": st.Groups, "total": st.Total}
 		out["manuallyStopped"] = st.ManuallyStopped
-		if st.LastError != "" {
+		if st.LastError != "" && agh.Installed(p) && enabled {
 			out["lastError"] = st.LastError
 		}
 		if st.LastOK != "" {
@@ -131,6 +168,7 @@ func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, out)
 }
+
 func aghAssetArch() string {
 	a, _, e := agh.DetectArch()
 	if e != nil {
@@ -155,10 +193,7 @@ func (s *Server) getAghReleases(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"tag": rel.Tag, "arch": arch, "archDetail": detail, "asset": nil, "current": aghMarkerVersion(s.aghPaths())}
 	if ok {
 		out["asset"] = asset
-		b, _ := os.ReadFile(filepath.Join(s.aghPaths().MarkerDir, ".installed-by-mawg"))
-		var m map[string]string
-		_ = json.Unmarshal(b, &m)
-		out["updateAvailable"] = agh.Installed(s.aghPaths()) && m["tag"] != asset.Name
+		out["updateAvailable"] = agh.UpdateAvailable(s.aghPaths(), asset)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -174,46 +209,50 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fmt.Errorf("кривой запрос"))
 		return
 	}
-	_, _, oldAuth := s.store.AghSettings()
-	auth := oldAuth
-	if req.Password != nil {
-		if *req.Password == "" {
-			auth = ""
-		} else {
-			user := req.Username
-			if user == "" && oldAuth != "" {
-				if raw, e := base64.StdEncoding.DecodeString(oldAuth); e == nil {
-					if i := strings.IndexByte(string(raw), ':'); i >= 0 {
-						user = string(raw[:i])
-					}
-				}
-			}
-			if user == "" {
-				writeErr(w, fmt.Errorf("укажите логин AdGuard Home"))
-				return
-			}
-			auth = base64.StdEncoding.EncodeToString([]byte(user + ":" + *req.Password))
-		}
-	}
-	if req.CollectorURL == "" {
-		req.CollectorURL = "http://127.0.0.1:8097"
-	}
-	if req.AGHURL == "" {
-		req.AGHURL = "http://192.168.1.2:3000"
-	}
-	if e := s.store.SetAghSettings(req.Enabled, req.CollectorURL, req.AGHURL, auth); e != nil {
+	oldEnabled, oldCollector, oldAuth := s.store.AghSettings()
+	oldSource := s.store.AghSourceURL()
+	auth, e := aghCreds(oldAuth, req.Username, req.Password)
+	if e != nil {
 		writeErr(w, e)
 		return
 	}
+	// пустое поле в запросе = «не менять»: переключение галки не должно
+	// затирать введённые адреса
+	collector := strings.TrimSpace(req.CollectorURL)
+	if collector == "" {
+		collector = oldCollector
+	}
+	source := strings.TrimSpace(req.AGHURL)
+	if source == "" {
+		source = oldSource
+	}
+	if e := s.store.SetAghSettings(req.Enabled, collector, source, auth); e != nil {
+		writeErr(w, e)
+		return
+	}
+	collector = strings.TrimRight(collector, "/")
+	source = s.store.AghSourceURL()
 	p := s.aghPaths()
-	if agh.Installed(p) && (req.Password != nil || req.AGHURL != "" || req.CollectorURL != "") {
-		if e := agh.WriteAGHConfig(p, req.AGHURL, auth); e != nil {
+	if agh.Installed(p) {
+		port, _ := agh.PortFromCollectorURL(collector) // уже проверен хранилищем
+		changed, e := agh.WriteConfig(p, agh.Config{SourceURL: source, Auth: auth, Port: port})
+		if e != nil {
 			writeErr(w, fmt.Errorf("настройки сохранены в MAWG, но конфиг коллектора не записан: %w", e))
 			return
 		}
-		if s.engine == nil || !s.engine.AghManuallyStopped() {
-			if e := agh.Service(p, "restart", nil); e != nil {
-				writeErr(w, fmt.Errorf("конфиг сохранён, но рестарт коллектора не удался: %w", e))
+		manual := s.engine != nil && s.engine.AghManuallyStopped()
+		var action string
+		switch {
+		case req.Enabled && !manual && changed:
+			action = "restart" // демон читает конфиг только при старте
+		case req.Enabled && !manual && !oldEnabled:
+			action = "start"
+		case !req.Enabled && oldEnabled:
+			action = "stop" // выключено значит не работает; ручной остановкой не считается
+		}
+		if action != "" {
+			if e := agh.Service(p, action, nil); e != nil {
+				writeErr(w, fmt.Errorf("настройки сохранены, но действие %q над коллектором не удалось: %w", action, e))
 				return
 			}
 		}
@@ -223,8 +262,42 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		msg = "включён"
 	}
 	s.store.LogEvent("agh", "settings", "сбор DNS-ответов AGH "+msg)
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": req.Enabled, "url": req.CollectorURL, "aghUrl": req.AGHURL, "authConfigured": auth != ""})
+	_, _, newAuth := s.store.AghSettings()
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": req.Enabled, "url": collector, "aghUrl": source, "authConfigured": newAuth != ""})
 }
+
+// postAghCheck - явная проверка соединения с AGH. Пустые поля берутся из
+// сохранённых настроек, так что адрес и пароль можно проверить до сохранения
+// и до установки коллектора.
+func (s *Server) postAghCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AGHURL   string  `json:"aghUrl"`
+		Username string  `json:"username"`
+		Password *string `json:"password"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	_, _, oldAuth := s.store.AghSettings()
+	url := strings.TrimSpace(req.AGHURL)
+	if url == "" {
+		url = s.store.AghSourceURL()
+	}
+	if url == "" {
+		writeErr(w, fmt.Errorf("укажите адрес AdGuard Home"))
+		return
+	}
+	auth, e := aghCreds(oldAuth, req.Username, req.Password)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	state, detail := probeAdGuardHomeURL(r.Context(), url, auth)
+	out := map[string]any{"connection": state}
+	if detail != "" {
+		out["error"] = detail
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) postAghInstall(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 290*time.Second)
 	defer cancel()
@@ -245,7 +318,7 @@ func (s *Server) postAghInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _, auth := s.store.AghSettings()
 	sourceURL := s.store.AghSourceURL()
-	res, e := agh.Install(ctx, agh.InstallOptions{Paths: s.aghPaths(), Asset: asset, AghURL: sourceURL, AghAuth: auth})
+	res, e := agh.Install(ctx, agh.InstallOptions{Paths: s.aghPaths(), Asset: asset, AghURL: sourceURL, AghAuth: auth, Port: s.aghPort()})
 	if e != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": e.Error(), "output": res.Log})
 		return
@@ -276,7 +349,7 @@ func (s *Server) postAghUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _, auth := s.store.AghSettings()
 	sourceURL := s.store.AghSourceURL()
-	res, e := agh.Install(r.Context(), agh.InstallOptions{Paths: s.aghPaths(), Asset: agh.ReleaseAsset{Name: h.Filename}, Archive: data, AghURL: sourceURL, AghAuth: auth})
+	res, e := agh.Install(r.Context(), agh.InstallOptions{Paths: s.aghPaths(), Asset: agh.ReleaseAsset{Name: h.Filename}, Archive: data, AghURL: sourceURL, AghAuth: auth, Port: s.aghPort()})
 	if e != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": e.Error(), "output": res.Log})
 		return

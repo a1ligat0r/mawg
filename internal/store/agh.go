@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+
+	"mawg/internal/aghcfg"
 )
 
 // AghSettings returns enabled, local collector API URL and AGH Basic auth payload.
@@ -14,25 +16,56 @@ func (s *Store) AghSettings() (bool, string, string) {
 	v := s.root.Settings.WithDefaults()
 	return v.AghEnabled, v.AghURL, v.AghToken
 }
+
+// AghSourceURL - базовый адрес AdGuard Home; пусто, пока пользователь его не
+// задал (угадывать хост нельзя: демон будет слать запросы по этому адресу).
 func (s *Store) AghSourceURL() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.root.Settings.WithDefaults().AghSourceURL
+	return s.root.Settings.AghSourceURL
 }
+
+// AghManualStop - коллектор остановлен пользователем (переживает рестарт mawg).
+func (s *Store) AghManualStop() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.root.Settings.AghManualStop
+}
+
+func (s *Store) SetAghManualStop(v bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root.Settings.AghManualStop == v {
+		return nil
+	}
+	s.root.Settings.AghManualStop = v
+	return s.saveLocked(filepath.Join(s.base, "config.json"), s.root)
+}
+
+// SetAghSettings проверяет и сохраняет настройки. Адрес локального API
+// коллектора - только loopback (демон слушает 127.0.0.1); адрес AdGuard Home -
+// http://хост:порт без пути (демон умеет только http). Адрес AGH может быть
+// пуст, пока интеграция выключена: включить без адреса нельзя.
 func (s *Store) SetAghSettings(enabled bool, collectorURL, sourceURL, auth string) error {
 	collectorURL = strings.TrimRight(strings.TrimSpace(collectorURL), "/")
+	if _, err := aghcfg.PortFromCollectorURL(collectorURL); err != nil {
+		return err
+	}
 	sourceURL = strings.TrimSpace(sourceURL)
-	cu, e := url.Parse(collectorURL)
-	if e != nil || cu.Scheme != "http" || cu.Host == "" || cu.User != nil || cu.Fragment != "" {
-		return fmt.Errorf("URL локального коллектора должен быть HTTP, например http://127.0.0.1:8097")
+	if sourceURL != "" {
+		su, e := url.Parse(sourceURL)
+		if e != nil || su.Scheme != "http" || su.Host == "" || su.User != nil || su.Fragment != "" {
+			return fmt.Errorf("URL AdGuard Home должен быть HTTP, например http://192.168.1.2:3000 (https коллектор не поддерживает)")
+		}
+		sourceURL = su.Scheme + "://" + su.Host
+	} else if enabled {
+		return fmt.Errorf("укажите адрес AdGuard Home")
 	}
-	su, e := url.Parse(sourceURL)
-	if e != nil || su.Scheme != "http" || su.Host == "" || su.User != nil || su.Fragment != "" {
-		return fmt.Errorf("URL AdGuard Home должен быть HTTP, например http://192.168.1.2:3000")
-	}
-	sourceURL = su.Scheme + "://" + su.Host
 	if len(collectorURL) > 200 || len(sourceURL) > 512 || len(auth) > 512 {
 		return fmt.Errorf("адрес или данные авторизации слишком длинные")
+	}
+	if err := aghcfg.ValidateAuth(auth); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

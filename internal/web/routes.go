@@ -110,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/agh/install", s.postAghInstall)
 	mux.HandleFunc("POST /api/v1/agh/upload", s.postAghUpload)
 	mux.HandleFunc("POST /api/v1/agh/power", s.postAghPower)
+	mux.HandleFunc("POST /api/v1/agh/check", s.postAghCheck)
 	mux.HandleFunc("GET /api/v1/system/engines", s.getEnginesDiag)
 	mux.HandleFunc("GET /api/v1/system/diagnostics", s.getDiagnostics)
 

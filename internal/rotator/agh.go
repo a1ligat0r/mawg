@@ -1,16 +1,22 @@
 package rotator
 
-// Поллер AdGuard Home source: раз в 30с дельта дампа таблицы «имя ->
-// адрес», локальный матчинг против доменных правил групп, age-out и дрейф-синк
-// managed subnet-правил через каскад. Здесь же надзор демоном: healthz болен
-// несколько тиков подряд при включённой интеграции - рестарт init-скриптом с
-// бюджетом в час (как healMagitrickle; автозапуск роутера - сам init-скрипт,
-// mawg выключен - sniq живёт своей жизнью).
+// Поллер AdGuard Home source: раз в 30с дамп таблицы «имя -> адрес» от
+// локального коллектора agh-for-mawg, локальный матчинг против доменных
+// правил групп и дрейф-синк managed subnet-правил через каскад. Здесь же
+// надзор за демоном: healthz болен несколько тиков подряд при включённой
+// интеграции - рестарт init-скриптом с бюджетом в час (как healMagitrickle).
+//
+// Дамп коллектора - всегда полный снимок (full=true), поэтому выученное
+// каждый тик пересобирается с нуля в детерминированном порядке (самые давние
+// первыми: потолок группы выталкивает давнее). Набор не дёргается, пока не
+// изменились сами DNS-данные, а то, что коллектор забыл (TTL, вытеснение),
+// уходит сразу, а не суточным age-out.
 
 import (
 	"context"
-	"net"
+	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,26 +43,28 @@ type aghWorker struct {
 	mt    *magitrickle.Client
 	casc  *cascade.Manager
 
-	// Restart/BinPresent подключает установщик (sniqinstall): без него надзор
-	// выключен - поллер лишь отмечает болезнь в статусе
+	// Restart/Stop/BinPresent подключает main (init-скрипт демона): без них
+	// надзор выключен - поллер лишь отмечает болезнь в статусе
 	Restart    func(ctx context.Context) error
+	Stop       func(ctx context.Context) error
 	BinPresent func() bool
 
-	mu         sync.Mutex
-	client     *sniq.Client
-	learned    *sniq.Learned
-	seq        uint64
-	epoch      uint32
-	haveCursor bool
-	fails      int
-	restarts   []time.Time
-	lastErr    string
-	lastOK     time.Time
-	enabled    bool
-	// manuallyStopped blocks supervisor restarts until an explicit start/restart.
-	manuallyStopped bool
+	mu       sync.Mutex
+	client   *sniq.Client
+	learned  *sniq.Learned
+	fails    int
+	restarts []time.Time
+	lastErr  string
+	lastOK   time.Time
+	enabled  bool
 	// teardownDone - демонтаж managed-правил после выключения сделан
 	teardownDone bool
+	// disabledStopped - выключенную интеграцию демон уже остановлен (до
+	// следующего включения не трогаем: пользователь мог запустить вручную)
+	disabledStopped bool
+	// filterCleared - у этого коллектора снят глобальный фильтр подсетей
+	// (старые версии mawg заливали туда подсети всех групп)
+	filterCleared bool
 	// skippedSeen - regex-правила вне stdlib уже помечены в журнал
 	skippedSeen map[string]bool
 	// антиспам-окно записи: что последний раз ушло в MT и когда
@@ -114,7 +122,7 @@ func (w *aghWorker) status() AghStatus {
 		LastError:       w.lastErr,
 		Groups:          w.learned.Counts(),
 		Total:           w.learned.Total(),
-		ManuallyStopped: w.manuallyStopped,
+		ManuallyStopped: w.store.AghManualStop(),
 	}
 	if !w.lastOK.IsZero() {
 		st.LastOK = w.now().Sub(w.lastOK).Truncate(time.Second).String()
@@ -122,19 +130,21 @@ func (w *aghWorker) status() AghStatus {
 	return st
 }
 
+func (w *aghWorker) installed() bool { return w.BinPresent != nil && w.BinPresent() }
+
 func (w *aghWorker) tick(ctx context.Context) {
 	enabled, url, _ := w.store.AghSettings()
 	w.mu.Lock()
 	if url != w.client.BaseURL {
-		// адрес/токен сменились - курсор и выученное недействительны
+		// адрес коллектора сменился - выученное недействительно
 		w.client = sniq.New(url, "")
-		w.haveCursor = false
+		w.filterCleared = false
 		w.learned.Reset()
 	}
-	enabledToggled := enabled != w.enabled
-	if enabledToggled {
+	if enabled != w.enabled {
 		w.enabled = enabled
 		w.teardownDone = false
+		w.disabledStopped = false
 	}
 	client := w.client
 	// выключена (или mawg перезапущен уже выключенным) - дотянуть демонтаж
@@ -143,6 +153,21 @@ func (w *aghWorker) tick(ctx context.Context) {
 	w.mu.Unlock()
 	if needTeardown {
 		w.teardown()
+	}
+
+	if !w.installed() {
+		// нечего опрашивать и не на что жаловаться: коллектор не ставили
+		w.mu.Lock()
+		w.fails, w.lastErr, w.lastOK = 0, "", time.Time{}
+		w.mu.Unlock()
+		return
+	}
+	if !enabled {
+		w.stopWhenDisabled(ctx)
+		w.mu.Lock()
+		w.fails, w.lastErr = 0, ""
+		w.mu.Unlock()
+		return
 	}
 
 	if !client.Healthz(ctx) {
@@ -159,25 +184,47 @@ func (w *aghWorker) tick(ctx context.Context) {
 	w.lastErr = ""
 	w.lastOK = w.now()
 	w.mu.Unlock()
-	if !enabled {
-		return
-	}
 	w.poll(ctx)
 }
 
+// stopWhenDisabled: «выключено» значит не работает. Автозапуск роутера поднимает
+// демон при загрузке независимо от mawg - его гасит этот шаг (один раз после
+// выключения; если пользователь потом запустит вручную, не мешаем).
+func (w *aghWorker) stopWhenDisabled(ctx context.Context) {
+	w.mu.Lock()
+	done := w.disabledStopped
+	w.mu.Unlock()
+	if done || w.Stop == nil {
+		return
+	}
+	w.mu.Lock()
+	w.disabledStopped = true
+	client := w.client
+	w.mu.Unlock()
+	if !client.Healthz(ctx) {
+		return // и так не работает
+	}
+	if err := w.Stop(ctx); err != nil {
+		w.store.LogEvent("agh", "supervise", "остановить выключенный коллектор не удалось: "+err.Error())
+		return
+	}
+	w.store.LogEvent("agh", "supervise", "интеграция выключена - коллектор остановлен")
+}
+
 // supervise restarts only unexpectedly failed daemons. A manual stop is
-// sticky until the user explicitly starts or restarts the collector.
+// sticky (it is stored, so it survives a mawg restart) until the user
+// explicitly starts or restarts the collector.
 func (w *aghWorker) supervise(ctx context.Context, fails int) {
 	if fails < aghSickTicks {
 		return
 	}
 	w.mu.Lock()
-	blocked := !w.enabled || w.manuallyStopped
+	blocked := !w.enabled
 	w.mu.Unlock()
-	if blocked {
+	if blocked || w.store.AghManualStop() {
 		return
 	}
-	if w.Restart == nil || w.BinPresent == nil || !w.BinPresent() {
+	if w.Restart == nil || !w.installed() {
 		return
 	}
 	w.mu.Lock()
@@ -203,85 +250,89 @@ func (w *aghWorker) supervise(ctx context.Context, fails int) {
 }
 
 // markManuallyStopped prevents the health supervisor from undoing a user stop.
-func (w *aghWorker) markManuallyStopped() {
-	w.mu.Lock()
-	w.manuallyStopped = true
-	w.mu.Unlock()
-}
+func (w *aghWorker) markManuallyStopped() { _ = w.store.SetAghManualStop(true) }
 
 // allowManualStart clears the manual-stop latch after an explicit successful start.
 func (w *aghWorker) allowManualStart() {
+	_ = w.store.SetAghManualStop(false)
 	w.mu.Lock()
-	w.manuallyStopped = false
 	w.fails = 0
 	w.mu.Unlock()
 }
 
-// aghExcludedSubnets returns enabled, broad IPv4 subnet rules. /31 and /32
-// are intentionally ignored: they are host/small-link routes, not large
-// address pools. Auto-learned "agh" rules are excluded to prevent feedback.
-func aghExcludedSubnets(groups []magitrickle.Group) []string {
-	seen := make(map[string]bool)
-	var out []string
-	for _, g := range groups {
-		if !g.Enable {
-			continue
-		}
-		for _, r := range g.Rules {
-			if !r.Enable || r.Type != "subnet" || r.Name == cascade.AghRuleName {
-				continue
-			}
-			_, network, err := net.ParseCIDR(r.Rule)
-			if err != nil {
-				continue
-			}
-			ones, bits := network.Mask.Size()
-			if bits != 32 || ones > 30 {
-				continue
-			}
-			cidr := network.String()
-			if !seen[cidr] {
-				seen[cidr] = true
-				out = append(out, cidr)
-			}
+type aghTarget struct {
+	id      string
+	matcher *sniq.Matcher
+	cover   []netip.Prefix // подсети, которые пользователь уже держит в этой группе
+}
+
+// covered - адрес уже накрыт подсетью пользователя в этой же группе: писать
+// /32 рядом незачем. Подсети других групп ничего не решают: у домена из
+// верхней группы свой маршрут, и он не должен теряться из-за чужой подсети.
+func (t aghTarget) covered(cidr string) bool {
+	if len(t.cover) == 0 {
+		return false
+	}
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return false
+	}
+	for _, c := range t.cover {
+		if c.Contains(p.Addr()) {
+			return true
 		}
 	}
-	sort.Strings(out)
+	return false
+}
+
+// aghUserSubnets - включённые IPv4 subnet-правила группы, заведённые
+// пользователем (managed-правила agh и sniq не в счёт).
+func aghUserSubnets(g magitrickle.Group) []netip.Prefix {
+	var out []netip.Prefix
+	for _, r := range g.Rules {
+		if !r.Enable || r.Type != "subnet" || r.Name == cascade.AghRuleName || r.Name == cascade.SniqRuleName {
+			continue
+		}
+		p, err := netip.ParsePrefix(r.Rule)
+		if err != nil || !p.Addr().Is4() {
+			continue
+		}
+		out = append(out, p.Masked())
+	}
 	return out
 }
 
 func (w *aghWorker) poll(ctx context.Context) {
 	w.mu.Lock()
-	client, seq, epoch, haveCursor := w.client, w.seq, w.epoch, w.haveCursor
+	client, cleared := w.client, w.filterCleared
 	w.mu.Unlock()
 
-	// Subnet exclusions are derived from active MagiTrickle rules. Push the
-	// compact set before reading the next DNS delta so excluded answers never
-	// enter the collector's persistent table.
 	groups, err := w.mt.GroupsWithRules(ctx)
 	if err != nil {
+		w.mu.Lock()
+		w.lastErr = "MagiTrickle недоступен: " + err.Error()
+		w.mu.Unlock()
 		return
 	}
-	if err := client.SetExcludedSubnets(ctx, aghExcludedSubnets(groups)); err != nil {
-		// Older collector binaries may not expose this endpoint yet; keep
-		// normal collection working and retry on the next tick.
-		w.mu.Lock()
-		w.lastErr = "фильтр подсетей коллектора: " + err.Error()
-		w.mu.Unlock()
+	if !cleared {
+		// Прежние версии mawg заливали в коллектор подсети всех групп: он
+		// фильтровал глобально и не знал про порядок групп. Теперь покрытие
+		// считается по группам здесь, а старый фильтр снимаем (один раз).
+		// 404 - коллектор без этого эндпоинта, снимать нечего.
+		if err := client.SetExcludedSubnets(ctx, nil); err == nil || strings.Contains(err.Error(), "HTTP 404") {
+			w.mu.Lock()
+			w.filterCleared = true
+			w.mu.Unlock()
+		}
 	}
-	dump, err := client.Dump(ctx, seq, epoch)
+	dump, err := client.Dump(ctx, 0, 0)
 	if err != nil {
 		w.mu.Lock()
 		w.lastErr = err.Error()
 		w.mu.Unlock()
 		return
 	}
-	type target struct {
-		id      string
-		matcher *sniq.Matcher
-	}
-	var targets []target
-	matchers := make(map[string]*sniq.Matcher, len(groups))
+	var targets []aghTarget
 	for _, g := range groups {
 		if cascade.AghSkipGroup(g.Name) {
 			continue
@@ -291,25 +342,33 @@ func (w *aghWorker) poll(ctx context.Context) {
 			w.noteSkipped(g.Name, m.Skipped)
 			continue
 		}
-		targets = append(targets, target{id: g.ID, matcher: m})
-		matchers[g.ID] = m
+		targets = append(targets, aghTarget{id: g.ID, matcher: m, cover: aghUserSubnets(g)})
 	}
+
+	// самые давние первыми: Observe выталкивает самый давний, потолок группы
+	// оставляет самые свежие, порядок строк дампа не влияет на результат
+	entries := dump.Entries
+	sort.SliceStable(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if a.LastSeen != b.LastSeen {
+			return a.LastSeen < b.LastSeen
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.CIDR < b.CIDR
+	})
 	w.mu.Lock()
-	if !haveCursor || dump.Epoch != w.epoch {
+	if dump.Full {
 		w.learned.Reset()
 	}
-	for _, e := range dump.Entries {
+	for _, e := range entries {
 		for _, t := range targets {
-			if t.matcher.Match(e.Name) {
+			if t.matcher.Match(e.Name) && !t.covered(e.CIDR) {
 				w.learned.Observe(t.id, e.CIDR, e.Name, e.LastSeen)
 			}
 		}
 	}
-	// ревалидация против живых правил (кейс 09.12: выключенное правило
-	// оставляло адреса в группе до суток - имя не сверялось ни с чем);
-	// до Expire: снятое ревалидацией не должно переживать age-out
-	w.learned.Revalidate(matchers)
-	w.seq, w.epoch, w.haveCursor = dump.Seq, dump.Epoch, true
 	w.mu.Unlock()
 
 	w.learned.Expire()

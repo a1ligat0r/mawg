@@ -204,9 +204,10 @@ func (e *Engine) SetSniqSupervisor(restart func(ctx context.Context) error, binP
 }
 
 // SetAghSupervisor - надзор за отдельным демоном AdGuard Home collector.
-func (e *Engine) SetAghSupervisor(restart func(ctx context.Context) error, binPresent func() bool) {
+func (e *Engine) SetAghSupervisor(restart, stop func(ctx context.Context) error, binPresent func() bool) {
 	if e.aghW != nil {
 		e.aghW.Restart = restart
+		e.aghW.Stop = stop
 		e.aghW.BinPresent = binPresent
 	}
 }

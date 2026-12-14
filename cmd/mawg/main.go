@@ -339,6 +339,7 @@ func main() {
 	aghPaths := agh.PathsFor(plat)
 	engine.SetAghSupervisor(
 		func(ctx context.Context) error { return agh.Service(aghPaths, "restart", nil) },
+		func(ctx context.Context) error { return agh.Service(aghPaths, "stop", nil) },
 		func() bool { return agh.Installed(aghPaths) },
 	)
 	engine.Start(ctx)

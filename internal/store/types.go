@@ -586,6 +586,10 @@ type Settings struct {
 	// AghManualStop - пользователь остановил коллектор: надзор его не поднимает
 	// (хранится, чтобы перезапуск mawg не оживлял остановленное).
 	AghManualStop bool `json:"aghManualStop,omitempty"`
+	// AghCoverScope - чьи подсети пользователя «накрывают» выученный адрес и
+	// отменяют запись отдельного /32: "group" - только группы, где сработал
+	// домен (по умолчанию), "all" - любой включённой группы.
+	AghCoverScope string `json:"aghCoverScope,omitempty"`
 }
 
 // DnsHost - запись своего списка локальных имён (Settings.DnsHosts).

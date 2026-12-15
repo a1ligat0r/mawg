@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { UiBadge, UiButton, UiHint, UiInput } from '../../components/ui'
+import { UiBadge, UiButton, UiHint, UiInput, UiSelect, type UiSelectOption } from '../../components/ui'
 import { api } from '../../api/client'
 import { useConfirm } from '../../stores/confirm'
 import { useToast } from '../../stores/toast'
@@ -14,8 +14,8 @@ type Stats = {
 }
 type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean; manuallyStopped?: boolean
-  url: string; aghUrl: string; authConfigured?: boolean; authUsername?: string; arch?: string; version?: string
-  aghConnection?: 'connected' | 'disconnected' | 'error' | 'pending'; aghConnectionError?: string
+  url: string; aghUrl: string; authConfigured?: boolean; authUsername?: string; arch?: string
+  coverScope?: 'group' | 'all'; aghConnectionError?: string
   outdated?: boolean; stats?: Stats
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string; lastOk?: string
 }
@@ -35,6 +35,11 @@ const refreshBusy = ref(false)
 const archiveInput = ref<HTMLInputElement | null>(null)
 const saving = ref(false)
 const checking = ref(false)
+const coverScope = ref<'group' | 'all'>('group')
+const coverOptions: UiSelectOption[] = [
+  { value: 'group', label: 'Только группа домена', hint: 'Адрес не пишется, если его уже накрывает подсеть пользователя в группе, где сработал домен. Подсети других групп ничего не решают.' },
+  { value: 'all', label: 'Все группы', hint: 'Адрес не пишется, если его накрывает подсеть пользователя из любой включённой группы.' },
+]
 const check = ref<Check | null>(null)
 let timer: ReturnType<typeof setInterval> | undefined
 const installed = computed(() => !!status.value?.installed)
@@ -58,6 +63,7 @@ async function refresh(fill = false): Promise<void> {
       aghURL.value = status.value.aghUrl || ''
       username.value = status.value.authUsername || ''
       enabled.value = status.value.enabled
+      coverScope.value = status.value.coverScope === 'all' ? 'all' : 'group'
     }
   } catch (e) { push(e instanceof Error ? e.message : 'Не удалось прочитать статус AGH', true) }
   finally { refreshBusy.value = false }
@@ -88,6 +94,20 @@ async function save(passwordValue: string | null = null): Promise<boolean> {
 async function toggle(v: boolean): Promise<void> {
   enabled.value = v
   if (!await save(null)) enabled.value = !!status.value?.enabled
+}
+// Область учёта подсетей меняется сразу, без кнопки: остальные поля запроса не
+// передаются и не меняются (сервер оставляет пропущенное как есть).
+async function changeScope(v: string): Promise<void> {
+  const next = v === 'all' ? 'all' : 'group'
+  const prev = coverScope.value
+  coverScope.value = next
+  try {
+    await api('POST', '/agh/settings', { coverScope: next })
+    push(next === 'all' ? 'Подсети всех групп учитываются при записи адресов' : 'Подсети учитываются только в группе домена')
+  } catch (e) {
+    coverScope.value = prev
+    push(e instanceof Error ? e.message : 'Не удалось сохранить настройку', true)
+  }
 }
 async function runCheck(): Promise<void> {
   if (checking.value) return
@@ -121,7 +141,6 @@ async function request(action: string): Promise<void> {
 }
 async function install(): Promise<void> {
   if (props.busyId) return
-  if (!aghURL.value.trim()) { push('Сначала укажите адрес AdGuard Home в настройках ниже', true); return }
   const updating = installed.value
   const ok = await confirm({
     title: updating ? 'Обновить коллектор AGH?' : 'Установить коллектор AGH?',
@@ -129,7 +148,9 @@ async function install(): Promise<void> {
     okLabel: updating ? 'Обновить' : 'Установить',
   })
   if (!ok) return
-  if (!await save(password.value || null)) return
+  // при обновлении введённые, но не сохранённые значения применяются до замены; первая установка
+  // идёт без настроек (карточка их скрывает до установки), адрес вводится после неё
+  if (updating && !await save(password.value || null)) return
   await props.runInstall({ id: 'agh-for-mawg' })
   await refresh(true)
   await loadRelease()
@@ -151,7 +172,7 @@ async function upload(e: Event): Promise<void> {
     const response = await fetch('/api/v1/agh/upload', { method: 'POST', body: form })
     const result = await response.json() as {ok?: boolean; error?: string; version?: string}
     if (!response.ok || !result.ok) throw new Error(result.error || 'Установка из архива не удалась')
-    push('Коллектор AGH установлен: ' + (result.version || 'готово'))
+    push('Коллектор AGH установлен. Укажите адрес AdGuard Home в настройках карточки')
     await refresh(); await loadRelease()
   } catch (err) { push(err instanceof Error ? err.message : String(err), true) }
   finally { busy.value = '' }
@@ -166,32 +187,28 @@ async function upload(e: Event): Promise<void> {
         <input ref="archiveInput" type="file" accept=".tar.gz,.gz" hidden @change="upload">
         <UiButton :busy="busy === 'archive'" @click="selectArchive">Загрузить архив</UiButton>
       </div>
-      <UiButton :busy="checking" :disabled="checking || !aghURL" @click="runCheck">Проверить соединение</UiButton>
+      <UiButton v-if="installed" :busy="checking" :disabled="checking || !aghURL" @click="runCheck">Проверить соединение</UiButton>
       <UiButton :busy="refreshBusy" :disabled="refreshBusy" @click="refresh()">Обновить статус</UiButton>
     </span>
   </div>
   <div class="aghrow">
     <div class="coreline">
       <b>agh-for-mawg</b>
-      <UiBadge v-if="installed" :text="status?.version || 'установлен'" variant="info" />
       <UiBadge v-if="installed && !status?.managed" text="не установлен MAWG" variant="warn" />
       <UiBadge :text="!installed ? 'не установлен' : status?.healthy ? 'работает' : status?.manuallyStopped ? 'остановлен' : 'не отвечает'" :variant="status?.healthy ? 'ok' : status?.manuallyStopped ? 'warn' : 'muted'" />
-      <UiBadge v-if="installed && status?.healthy && status?.aghConnection === 'pending'" text="AdGuard Home: ждём первого опроса" variant="muted" />
-      <UiBadge v-if="status?.aghConnection === 'connected'" text="AdGuard Home: Подключен" variant="ok" />
-      <UiBadge v-else-if="status?.aghConnection === 'error'" text="AdGuard Home: Ошибка" variant="err" :tooltip="status?.aghConnectionError || 'Ошибка подключения к AdGuard Home'" />
-      <UiBadge v-else-if="status?.aghConnection === 'disconnected'" text="AdGuard Home: Не подключён" variant="warn" :tooltip="status?.aghConnectionError || 'AdGuard Home недоступен'" />
       <UiBadge v-if="status?.stats?.table" :text="`имён: ${status.stats.table.names || 0} · адресов: ${status.stats.table.addresses || 0} · память: ${Math.ceil((status.stats.table.memory || 0) / 1024)} КБ`" variant="info" />
       <UiBadge v-if="status?.learned?.total" :text="`в группы: ${status.learned.total} (${learnedGroups} шт.)`" variant="ok" />
       <UiBadge v-if="release?.updateAvailable" text="доступно обновление" variant="info" />
       <UiBadge v-if="status?.outdated" text="старая версия коллектора" variant="warn" tooltip="Работает, но без диагностики опроса и счётчиков пропусков. Обновите коллектор." />
-      <UiBadge v-if="check?.connection === 'connected'" text="проверка: подключено" variant="ok" />
-      <UiBadge v-else-if="check?.connection === 'error'" text="проверка: ошибка" variant="err" :tooltip="check.error" />
-      <UiBadge v-else-if="check?.connection === 'disconnected'" text="проверка: не подключён" variant="warn" :tooltip="check.error" />
+      <UiBadge v-if="check?.connection === 'connected'" text="AdGuard Home: Подключен" variant="ok" />
+      <UiBadge v-else-if="check?.connection === 'error'" text="AdGuard Home: Ошибка" variant="err" :tooltip="check.error" />
+      <UiBadge v-else-if="check?.connection === 'disconnected'" text="AdGuard Home: Не подключён" variant="warn" :tooltip="check.error" />
     </div>
     <p class="hint">Коллектор читает журнал AdGuard Home и передаёт MAWG реальные DNS A-ответы. Настройки DNS клиентов и upstream AGH не меняются. SNIQ остаётся независимым источником.</p>
     <p v-if="status?.stats?.poll_attempts !== undefined" class="pollhint" :class="{ pollerr: !!status.stats.poll_error }">
-      Опрос журнала: {{ status.stats.poll_ok || 0 }}/{{ status.stats.poll_attempts }} успешно · записей: {{ status.stats.poll_entries || 0 }} · A-запросов: {{ status.stats.a_questions || 0 }} · A-ответов: {{ status.stats.a_answers || 0 }} · принятых пар: {{ status.stats.accepted_observations || 0 }}<span v-if="status.stats.skipped_blocked !== undefined"> · пропущено (блокировки AGH, служебные и LAN-адреса, устаревшие): {{ skipped }}</span><span v-if="status.stats.poll_error"> · {{ status.stats.poll_error }}</span>
+      Опрос журнала: {{ status.stats.poll_ok || 0 }}/{{ status.stats.poll_attempts }} успешно · записей: {{ status.stats.poll_entries || 0 }} · A-запросов: {{ status.stats.a_questions || 0 }} · A-ответов: {{ status.stats.a_answers || 0 }} · принятых пар: {{ status.stats.accepted_observations || 0 }}<span v-if="status.stats.skipped_blocked !== undefined"> · пропущено (блокировки AGH, служебные и LAN-адреса, устаревшие): {{ skipped }}</span>
     </p>
+    <div v-if="installed && status?.aghConnectionError" class="coreerr">{{ status.aghConnectionError }}</div>
     <div v-if="status?.enabled && installed && status?.lastError" class="coreerr">{{ status.lastError }}</div>
     <div v-if="check?.error" class="coreerr">{{ check.error }}</div>
     <div v-if="installed" class="coreact">
@@ -204,8 +221,8 @@ async function upload(e: Event): Promise<void> {
       <UiButton variant="primary" :busy="props.busyId === 'agh-for-mawg'" :disabled="!!props.busyId" @click="install">Установить</UiButton>
       <UiHint text="или строкой в таблице зависимостей выше" />
     </div>
-    <label v-if="installed" class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving || (!aghURL && !status?.aghUrl)" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
-    <p v-else class="hint">Адрес и пароль можно ввести и проверить до установки: коллектор поставится сразу с ними.</p>
+    <template v-if="installed">
+    <label class="toggle"><input v-model="enabled" type="checkbox" :disabled="saving || (!aghURL && !status?.aghUrl)" @change="toggle(enabled)"> добавлять совпавшие адреса в группы MagiTrickle</label>
     <div class="access">
       <UiInput v-model="aghURL" label="Адрес AdGuard Home (без пути)" mono placeholder="http://192.168.1.2:3000" class="access-url" />
       <UiHint text="Протокол, IP/домен и порт (только http://). Путь /control/querylog добавляется автоматически." />
@@ -219,6 +236,11 @@ async function upload(e: Event): Promise<void> {
       <UiHint text="Адрес демона на самом роутере (только 127.0.0.1), не адрес AdGuard Home. Порт передаётся демону в конфиге." />
       <UiButton variant="primary" :busy="saving" @click="save(null)">Сохранить URL</UiButton>
     </div>
+    <div class="access">
+      <UiSelect :model-value="coverScope" label="Подсети пользователя при записи адресов" :options="coverOptions" class="access-url" @update:model-value="changeScope" />
+      <UiHint text="Какие подсети пользователя считаются «уже маршрутизируется»: выученный адрес под такой подсетью отдельным /32 не пишется." />
+    </div>
+    </template>
   </div>
 </template>
 

@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import SystemAgh from './SystemAgh.vue'
 
+vi.mock('../../stores/confirm', () => ({
+  useConfirm: () => ({ confirm: async () => true }),
+}))
+
 type Call = { method: string; url: string; body?: Record<string, unknown> }
 
 function stubApi(status: Record<string, unknown>, extra: Record<string, unknown> = {}) {
@@ -25,26 +29,29 @@ describe('SystemAgh (модульная схема)', () => {
   beforeEach(() => { vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] }) })
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
-  it('не установлен: нет ошибки «демон не отвечает», настройки доступны до установки', async () => {
+  it('не установлен: настройки и проверка скрыты, ошибок нет', async () => {
     stubApi({ ...base, installed: false, lastError: 'демон не отвечает' })
     const w = mount(SystemAgh, { props })
     await flushPromises()
     expect(w.text()).toContain('не установлен')
     expect(w.text()).not.toContain('демон не отвечает')
-    expect(w.text()).toContain('Адрес и пароль можно ввести и проверить до установки')
-    expect(w.find('input[placeholder="http://192.168.1.2:3000"]').exists()).toBe(true)
-    // заглушка адреса не подставляется в поле
-    expect((w.find('input[placeholder="http://192.168.1.2:3000"]').element as HTMLInputElement).value).toBe('')
+    expect(w.find('input[placeholder="http://192.168.1.2:3000"]').exists()).toBe(false)
+    expect(w.find('input[type="password"]').exists()).toBe(false)
+    expect(w.find('.psel-btn').exists()).toBe(false)
+    expect(w.findAll('button').some(b => b.text().includes('Проверить соединение'))).toBe(false)
+    expect(w.findAll('button').some(b => b.text() === 'Установить')).toBe(true)
   })
 
-  it('установка без адреса AdGuard Home не стартует', async () => {
+  it('установка не требует адреса AdGuard Home: он вводится после неё', async () => {
     stubApi({ ...base, installed: false })
     const run = vi.fn(async () => {})
+    const calls = stubApi({ ...base, installed: false })
     const w = mount(SystemAgh, { props: { busyId: '', runInstall: run } })
     await flushPromises()
     await w.findAll('button').find(b => b.text() === 'Установить')!.trigger('click')
     await flushPromises()
-    expect(run).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledWith({ id: 'agh-for-mawg' })
+    expect(calls.some(c => c.method === 'POST' && c.url.endsWith('/agh/settings'))).toBe(false)
   })
 
   it('показывает подключение из счётчиков коллектора и пропущенные записи', async () => {
@@ -57,7 +64,8 @@ describe('SystemAgh (модульная схема)', () => {
     const w = mount(SystemAgh, { props })
     await flushPromises()
     const t = w.text()
-    expect(t).toContain('AdGuard Home: Подключен')
+    expect(t).not.toContain('AdGuard Home: Подключен') // пассивного бейджа соединения нет
+    expect(t).not.toContain('abc') // версии в карточке нет
     expect(t).toContain('имён: 120 · адресов: 150')
     expect(t).toContain('9/10 успешно')
     expect(t).toContain('пропущено (блокировки AGH, служебные и LAN-адреса, устаревшие): 10')
@@ -73,7 +81,8 @@ describe('SystemAgh (модульная схема)', () => {
     const w = mount(SystemAgh, { props })
     await flushPromises()
     expect(w.text()).toContain('старая версия коллектора')
-    expect(w.text()).toContain('AdGuard Home: Ошибка')
+    expect(w.text()).toContain('AdGuard Home отклонил логин/пароль') // текст ошибки опроса
+    expect(w.text()).not.toContain('AdGuard Home: Ошибка') // бейдж только у явной проверки
   })
 
   it('галка отправляет сохранённый адрес и не трогает пароль', async () => {
@@ -88,7 +97,7 @@ describe('SystemAgh (модульная схема)', () => {
 
   it('проверка соединения берёт значения формы, в том числе несохранённый пароль', async () => {
     const calls = stubApi(
-      { ...base, installed: false, aghUrl: 'http://192.168.1.2:3000', authUsername: 'admin' },
+      { ...base, installed: true, healthy: true, aghUrl: 'http://192.168.1.2:3000', authUsername: 'admin' },
       { '/agh/check': { connection: 'error', error: 'Неверные логин/пароль AdGuard Home (HTTP 401)' } },
     )
     const w = mount(SystemAgh, { props })
@@ -98,7 +107,8 @@ describe('SystemAgh (модульная схема)', () => {
     await flushPromises()
     const post = calls.find(c => c.url.endsWith('/agh/check'))
     expect(post?.body).toMatchObject({ aghUrl: 'http://192.168.1.2:3000', username: 'admin', password: 'new-secret' })
-    expect(w.text()).toContain('проверка: ошибка')
+    expect(w.text()).toContain('AdGuard Home: Ошибка')
+    expect(w.text()).not.toContain('проверка:')
     expect(w.text()).toContain('Неверные логин/пароль')
   })
 
@@ -111,5 +121,35 @@ describe('SystemAgh (модульная схема)', () => {
     vi.advanceTimersByTime(16000)
     await flushPromises()
     expect((input.element as HTMLInputElement).value).toBe('http://10.0.0.5:3000')
+  })
+
+  it('успешная проверка соединения показывает «AdGuard Home: Подключен»', async () => {
+    stubApi({ ...base, installed: true, healthy: true, aghUrl: 'http://192.168.1.2:3000' }, { '/agh/check': { connection: 'connected' } })
+    const w = mount(SystemAgh, { props })
+    await flushPromises()
+    expect(w.text()).not.toContain('AdGuard Home: Подключен')
+    await w.findAll('button').find(b => b.text().includes('Проверить соединение'))!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('AdGuard Home: Подключен')
+  })
+
+  it('область учёта подсетей: переключение сохраняется сразу и не трогает остальное', async () => {
+    const calls = stubApi({ ...base, installed: true, healthy: true, enabled: true, aghUrl: 'http://192.168.1.2:3000', coverScope: 'group' })
+    const w = mount(SystemAgh, { props })
+    await flushPromises()
+    expect(w.find('.psel-btn').text()).toContain('Только группа домена')
+    await w.find('.psel-btn').trigger('click')
+    await w.findAll('.psel-item').find(b => b.text().includes('Все группы'))!.trigger('click')
+    await flushPromises()
+    const post = calls.find(c => c.method === 'POST' && c.url.endsWith('/agh/settings'))
+    expect(post?.body).toEqual({ coverScope: 'all' }) // без enabled/адреса/пароля
+    expect(w.find('.psel-btn').text()).toContain('Все группы')
+  })
+
+  it('сохранённая область «все группы» отображается при загрузке', async () => {
+    stubApi({ ...base, installed: true, healthy: true, aghUrl: 'http://192.168.1.2:3000', coverScope: 'all' })
+    const w = mount(SystemAgh, { props })
+    await flushPromises()
+    expect(w.find('.psel-btn').text()).toContain('Все группы')
   })
 })

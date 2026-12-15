@@ -195,6 +195,40 @@ func TestAghSettingsValidation(t *testing.T) {
 	}
 }
 
+// Область учёта подсетей и частичное обновление: пропущенные поля не меняются
+// (раньше запрос без enabled молча выключал интеграцию).
+func TestAghSettingsPartialUpdateAndCoverScope(t *testing.T) {
+	ts, _, st, _, _ := aghWebStand(t)
+	if code := putAgh(t, ts, `{"enabled":true,"aghUrl":"http://192.168.1.2:3000"}`); code != 200 {
+		t.Fatal(code)
+	}
+	if st.AghCoverScope() != "group" {
+		t.Fatalf("по умолчанию - группа домена: %q", st.AghCoverScope())
+	}
+	if code := putAgh(t, ts, `{"coverScope":"all"}`); code != 200 {
+		t.Fatalf("coverScope: %d", code)
+	}
+	if enabled, _, _ := st.AghSettings(); !enabled {
+		t.Fatal("запрос без поля enabled не должен выключать интеграцию")
+	}
+	if st.AghSourceURL() != "http://192.168.1.2:3000" || st.AghCoverScope() != "all" {
+		t.Fatalf("настройки: %q %q", st.AghSourceURL(), st.AghCoverScope())
+	}
+	if out := statusOf(t, ts); out["coverScope"] != "all" {
+		t.Fatalf("статус: %v", out["coverScope"])
+	}
+	if code := putAgh(t, ts, `{"coverScope":"everything"}`); code == 200 {
+		t.Fatal("неизвестная область должна отвергаться")
+	}
+	if st.AghCoverScope() != "all" {
+		t.Fatal("отвергнутое значение не должно сохраняться")
+	}
+	putAgh(t, ts, `{"coverScope":"group"}`)
+	if st.AghCoverScope() != "group" {
+		t.Fatal("возврат к группе домена")
+	}
+}
+
 func collectorStub(t *testing.T, apiLevel int, stats string) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

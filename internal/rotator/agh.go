@@ -266,9 +266,10 @@ type aghTarget struct {
 	cover   []netip.Prefix // подсети, которые пользователь уже держит в этой группе
 }
 
-// covered - адрес уже накрыт подсетью пользователя в этой же группе: писать
-// /32 рядом незачем. Подсети других групп ничего не решают: у домена из
-// верхней группы свой маршрут, и он не должен теряться из-за чужой подсети.
+// covered - адрес уже накрыт подсетью пользователя (своей группы или, при
+// области "all", любой включённой): писать /32 рядом незачем. По умолчанию
+// подсети других групп ничего не решают: у домена из верхней группы свой
+// маршрут, и он не должен теряться из-за чужой подсети.
 func (t aghTarget) covered(cidr string) bool {
 	if len(t.cover) == 0 {
 		return false
@@ -332,6 +333,17 @@ func (w *aghWorker) poll(ctx context.Context) {
 		w.mu.Unlock()
 		return
 	}
+	// Чьи подсети пользователя накрывают адрес: "group" - группы, где сработал
+	// домен; "all" - любой включённой группы (подсеть чужой группы тоже
+	// считается «уже маршрутизируется»).
+	var allCover []netip.Prefix
+	if w.store.AghCoverScope() == store.AghCoverAll {
+		for _, g := range groups {
+			if g.Enable && !cascade.AghSkipGroup(g.Name) {
+				allCover = append(allCover, aghUserSubnets(g)...)
+			}
+		}
+	}
 	var targets []aghTarget
 	for _, g := range groups {
 		if cascade.AghSkipGroup(g.Name) {
@@ -342,7 +354,11 @@ func (w *aghWorker) poll(ctx context.Context) {
 			w.noteSkipped(g.Name, m.Skipped)
 			continue
 		}
-		targets = append(targets, aghTarget{id: g.ID, matcher: m, cover: aghUserSubnets(g)})
+		cover := aghUserSubnets(g)
+		if allCover != nil {
+			cover = append(append([]netip.Prefix(nil), cover...), allCover...)
+		}
+		targets = append(targets, aghTarget{id: g.ID, matcher: m, cover: cover})
 	}
 
 	// самые давние первыми: Observe выталкивает самый давний, потолок группы

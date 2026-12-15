@@ -145,10 +145,6 @@ func Install(ctx context.Context, o InstallOptions) (InstallResult, error) {
 	if o.Bin == "" {
 		return res, fmt.Errorf("путь установки не задан")
 	}
-	if o.AghURL == "" {
-		// без адреса демон опрашивал бы случайный хост: ставим только настроенным
-		return res, fmt.Errorf("сначала укажите адрес AdGuard Home в настройках")
-	}
 	data := o.Archive
 	if len(data) == 0 {
 		f := o.Fetch

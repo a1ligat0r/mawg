@@ -119,7 +119,7 @@ func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{
 		"installed": agh.Installed(p), "managed": agh.ManagedByMawg(p), "enabled": enabled,
 		"url": collectorURL, "aghUrl": s.store.AghSourceURL(), "authConfigured": auth != "",
-		"authUsername": aghAuthUsername(auth), "arch": aghAssetArch(),
+		"authUsername": aghAuthUsername(auth), "arch": aghAssetArch(), "coverScope": s.store.AghCoverScope(),
 	}
 	c := s.aghClient()
 	healthy := agh.Installed(p) && c.Healthz(r.Context())
@@ -199,17 +199,29 @@ func (s *Server) getAghReleases(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Enabled      bool    `json:"enabled"`
+		// Enabled и CoverScope необязательны: пропущенное поле не меняется
+		Enabled      *bool   `json:"enabled"`
 		CollectorURL string  `json:"collectorUrl"`
 		AGHURL       string  `json:"aghUrl"`
 		Username     string  `json:"username"`
 		Password     *string `json:"password"`
+		CoverScope   *string `json:"coverScope"`
 	}
 	if e := json.NewDecoder(r.Body).Decode(&req); e != nil {
 		writeErr(w, fmt.Errorf("кривой запрос"))
 		return
 	}
 	oldEnabled, oldCollector, oldAuth := s.store.AghSettings()
+	enabled := oldEnabled
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	if req.CoverScope != nil {
+		if e := s.store.SetAghCoverScope(*req.CoverScope); e != nil {
+			writeErr(w, e)
+			return
+		}
+	}
 	oldSource := s.store.AghSourceURL()
 	auth, e := aghCreds(oldAuth, req.Username, req.Password)
 	if e != nil {
@@ -226,7 +238,7 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 	if source == "" {
 		source = oldSource
 	}
-	if e := s.store.SetAghSettings(req.Enabled, collector, source, auth); e != nil {
+	if e := s.store.SetAghSettings(enabled, collector, source, auth); e != nil {
 		writeErr(w, e)
 		return
 	}
@@ -243,11 +255,11 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		manual := s.engine != nil && s.engine.AghManuallyStopped()
 		var action string
 		switch {
-		case req.Enabled && !manual && changed:
+		case enabled && !manual && changed:
 			action = "restart" // демон читает конфиг только при старте
-		case req.Enabled && !manual && !oldEnabled:
+		case enabled && !manual && !oldEnabled:
 			action = "start"
-		case !req.Enabled && oldEnabled:
+		case !enabled && oldEnabled:
 			action = "stop" // выключено значит не работает; ручной остановкой не считается
 		}
 		if action != "" {
@@ -257,13 +269,15 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	msg := "выключен"
-	if req.Enabled {
-		msg = "включён"
+	if enabled != oldEnabled {
+		msg := "выключен"
+		if enabled {
+			msg = "включён"
+		}
+		s.store.LogEvent("agh", "settings", "сбор DNS-ответов AGH "+msg)
 	}
-	s.store.LogEvent("agh", "settings", "сбор DNS-ответов AGH "+msg)
 	_, _, newAuth := s.store.AghSettings()
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": req.Enabled, "url": collector, "aghUrl": source, "authConfigured": newAuth != ""})
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "url": collector, "aghUrl": source, "authConfigured": newAuth != "", "coverScope": s.store.AghCoverScope()})
 }
 
 // postAghCheck - явная проверка соединения с AGH. Пустые поля берутся из

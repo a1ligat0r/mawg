@@ -19,7 +19,7 @@ type Config struct {
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 
-var tunable = regexp.MustCompile(`(?m)^(INTERVAL|TTL|SAVE_INTERVAL)=['"]?([0-9]{1,6})['"]?\s*$`)
+var tunable = regexp.MustCompile(`(?m)^(INTERVAL|TTL|SAVE_INTERVAL|MAX_ENTRIES)=['"]?([0-9]{1,6})['"]?\s*$`)
 
 // RenderConfig собирает конфиг. Числовые настройки, которые пользователь мог
 // поправить руками (INTERVAL, TTL, SAVE_INTERVAL), берутся из существующего
@@ -40,10 +40,17 @@ func RenderConfig(existing []byte, c Config) []byte {
 		port = DefaultAPIPort
 	}
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "AGH_URL=%s\nAGH_AUTH=%s\nAPI_PORT=%d\nINTERVAL=%s\nTTL=%s\n",
-		shellQuote(c.SourceURL), shellQuote(c.Auth), port, num("INTERVAL", "45"), num("TTL", "86400"))
-	if v, ok := keep["SAVE_INTERVAL"]; ok {
-		fmt.Fprintf(&b, "SAVE_INTERVAL=%s\n", v)
+	// Адрес AdGuard Home задаётся после установки: пока его нет, строки AGH_URL
+	// нет и действует умолчание init-скрипта (127.0.0.1:3000), а не угаданный хост.
+	if c.SourceURL != "" {
+		fmt.Fprintf(&b, "AGH_URL=%s\n", shellQuote(c.SourceURL))
+	}
+	fmt.Fprintf(&b, "AGH_AUTH=%s\nAPI_PORT=%d\nINTERVAL=%s\nTTL=%s\n",
+		shellQuote(c.Auth), port, num("INTERVAL", "45"), num("TTL", "86400"))
+	for _, k := range []string{"SAVE_INTERVAL", "MAX_ENTRIES"} {
+		if v, ok := keep[k]; ok {
+			fmt.Fprintf(&b, "%s=%s\n", k, v)
+		}
 	}
 	return b.Bytes()
 }

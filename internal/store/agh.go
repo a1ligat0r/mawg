@@ -75,3 +75,36 @@ func (s *Store) SetAghSettings(enabled bool, collectorURL, sourceURL, auth strin
 	s.root.Settings.AghToken = auth
 	return s.saveLocked(filepath.Join(s.base, "config.json"), s.root)
 }
+
+// Области учёта подсетей пользователя при записи выученных адресов.
+const (
+	AghCoverGroup = "group"
+	AghCoverAll   = "all"
+)
+
+// AghCoverScope - "group" (по умолчанию) или "all".
+func (s *Store) AghCoverScope() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root.Settings.AghCoverScope == AghCoverAll {
+		return AghCoverAll
+	}
+	return AghCoverGroup
+}
+
+func (s *Store) SetAghCoverScope(scope string) error {
+	if scope != AghCoverGroup && scope != AghCoverAll {
+		return fmt.Errorf("область учёта подсетей: group или all")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := scope
+	if v == AghCoverGroup {
+		v = "" // значение по умолчанию не хранится
+	}
+	if s.root.Settings.AghCoverScope == v {
+		return nil
+	}
+	s.root.Settings.AghCoverScope = v
+	return s.saveLocked(filepath.Join(s.base, "config.json"), s.root)
+}

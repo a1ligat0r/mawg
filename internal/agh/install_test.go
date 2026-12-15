@@ -14,9 +14,9 @@ import (
 )
 
 func TestRenderConfigKeepsTunables(t *testing.T) {
-	old := []byte("AGH_URL='http://old:3000'\nAGH_AUTH=''\nAPI_PORT=9999\nINTERVAL=120\nTTL=3600\nSAVE_INTERVAL=0\nEVIL=$(reboot)\n")
+	old := []byte("AGH_URL='http://old:3000'\nAGH_AUTH=''\nAPI_PORT=9999\nINTERVAL=120\nTTL=3600\nSAVE_INTERVAL=0\nMAX_ENTRIES=1000\nEVIL=$(reboot)\n")
 	got := string(RenderConfig(old, Config{SourceURL: "http://192.168.1.5:3000", Auth: "dXNlcjpwYXNz", Port: 8100}))
-	for _, want := range []string{"AGH_URL='http://192.168.1.5:3000'", "AGH_AUTH='dXNlcjpwYXNz'", "API_PORT=8100", "INTERVAL=120", "TTL=3600", "SAVE_INTERVAL=0"} {
+	for _, want := range []string{"AGH_URL='http://192.168.1.5:3000'", "AGH_AUTH='dXNlcjpwYXNz'", "API_PORT=8100", "INTERVAL=120", "TTL=3600", "SAVE_INTERVAL=0", "MAX_ENTRIES=1000"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("нет %q в:\n%s", want, got)
 		}
@@ -25,8 +25,13 @@ func TestRenderConfigKeepsTunables(t *testing.T) {
 		t.Errorf("посторонние строки и старый порт не переносятся:\n%s", got)
 	}
 	fresh := string(RenderConfig(nil, Config{SourceURL: "http://x:3000"}))
-	if !strings.Contains(fresh, "API_PORT=8097") || !strings.Contains(fresh, "INTERVAL=45") || !strings.Contains(fresh, "TTL=86400") || strings.Contains(fresh, "SAVE_INTERVAL") {
+	if !strings.Contains(fresh, "API_PORT=8097") || !strings.Contains(fresh, "INTERVAL=45") || !strings.Contains(fresh, "TTL=86400") || strings.Contains(fresh, "SAVE_INTERVAL") || strings.Contains(fresh, "MAX_ENTRIES") {
 		t.Errorf("значения по умолчанию:\n%s", fresh)
+	}
+	// адрес AGH ещё не задан (установка до настроек): строки AGH_URL нет, действует умолчание демона
+	noURL := string(RenderConfig(nil, Config{}))
+	if strings.Contains(noURL, "AGH_URL") || !strings.Contains(noURL, "API_PORT=8097") {
+		t.Errorf("без адреса AGH строки AGH_URL быть не должно:\n%s", noURL)
 	}
 	q := string(RenderConfig(nil, Config{SourceURL: "http://x:3000/it's"}))
 	if !strings.Contains(q, `'http://x:3000/it'\''s'`) {
@@ -146,7 +151,7 @@ func archive(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-func TestInstallVerifiesChecksumAndNeedsURL(t *testing.T) {
+func TestInstallVerifiesChecksumAndWorksBeforeSettings(t *testing.T) {
 	dir := t.TempDir()
 	p := Paths{Bin: filepath.Join(dir, "bin", "agh-for-mawg"), Conf: filepath.Join(dir, "etc", "agh-for-mawg.conf"),
 		InitScript: filepath.Join(dir, "init", "S99"), MarkerDir: filepath.Join(dir, "marker"), OpenWrt: false}
@@ -155,9 +160,6 @@ func TestInstallVerifiesChecksumAndNeedsURL(t *testing.T) {
 	sum := sha256.Sum256(data)
 	good := hex.EncodeToString(sum[:])
 
-	if _, err := Install(context.Background(), InstallOptions{Paths: p, Archive: data, Run: run}); err == nil || !strings.Contains(err.Error(), "адрес AdGuard Home") {
-		t.Fatalf("без адреса AGH ставить нельзя: %v", err)
-	}
 	_, err := Install(context.Background(), InstallOptions{Paths: p, Archive: data, AghURL: "http://192.168.1.5:3000", Run: run,
 		Asset: ReleaseAsset{Name: "x.tar.gz", SHA256: strings.Repeat("0", 64)}})
 	if err == nil || !strings.Contains(err.Error(), "контрольная сумма") {
@@ -189,5 +191,21 @@ func TestPollErrorRU(t *testing.T) {
 	}
 	if got := PollErrorRU("что-то своё"); got != "что-то своё" {
 		t.Fatal(got)
+	}
+}
+
+// Настройки карточки скрыты, пока коллектор не установлен, поэтому установка
+// проходит без адреса AdGuard Home: он вводится после неё.
+func TestInstallWithoutAGHAddress(t *testing.T) {
+	dir := t.TempDir()
+	p := Paths{Bin: filepath.Join(dir, "bin", "agh-for-mawg"), Conf: filepath.Join(dir, "etc", "agh-for-mawg.conf"),
+		InitScript: filepath.Join(dir, "init", "S99"), MarkerDir: filepath.Join(dir, "marker")}
+	run := func(string, ...string) ([]byte, error) { return []byte("v1\n"), nil }
+	if _, err := Install(context.Background(), InstallOptions{Paths: p, Archive: archive(t), Run: run}); err != nil {
+		t.Fatalf("установка без адреса AGH: %v", err)
+	}
+	conf, _ := os.ReadFile(p.Conf)
+	if strings.Contains(string(conf), "AGH_URL") || !strings.Contains(string(conf), "API_PORT=8097") {
+		t.Fatalf("конфиг без адреса AGH: %s", conf)
 	}
 }

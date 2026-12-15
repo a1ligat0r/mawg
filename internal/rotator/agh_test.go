@@ -615,3 +615,52 @@ func TestAghManualStopSurvivesMawgRestart(t *testing.T) {
 		t.Fatalf("остановленный вручную коллектор не оживляем: рестартов %d", atomic.LoadInt32(&restarts))
 	}
 }
+
+// Переключатель области учёта подсетей пользователя: "group" - только группа,
+// где сработал домен; "all" - любая включённая группа. Подсеть выключенной
+// группы не накрывает ничего.
+func TestAghWorkerCoverScopeSwitch(t *testing.T) {
+	setup := func(scope string) []string {
+		c, url := newCollector(t)
+		now := time.Now().Unix()
+		c.set(entry("a.example.com", "93.184.216.34", now), entry("b.example.com", "151.101.1.1", now), entry("c.example.com", "20.1.2.3", now))
+		_, mtURL, state, _ := aghStands(t)
+		(*state)[0].Rules = append((*state)[0].Rules, magitrickle.Rule{ID: "own", Type: "subnet", Rule: "20.1.0.0/16", Enable: true})
+		*state = append(*state,
+			magitrickle.Group{ID: "g2", Name: "чужая", Interface: "wg1", Enable: true,
+				Rules: []magitrickle.Rule{{ID: "x1", Type: "subnet", Rule: "151.101.0.0/16", Enable: true}}},
+			magitrickle.Group{ID: "g3", Name: "выключенная", Interface: "wg2", Enable: false,
+				Rules: []magitrickle.Rule{{ID: "x2", Type: "subnet", Rule: "93.184.216.0/24", Enable: true}}})
+		w, st := newTestAghWorker(t, url, mtURL)
+		if scope != "" {
+			if err := st.SetAghCoverScope(scope); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w.tick(context.Background())
+		return aghManagedRules((*state)[0])
+	}
+	has := func(list []string, v string) bool {
+		for _, x := range list {
+			if x == v {
+				return true
+			}
+		}
+		return false
+	}
+
+	group := setup("") // по умолчанию - группа домена
+	if !has(group, "93.184.216.34/32") || !has(group, "151.101.1.1/32") || has(group, "20.1.2.3/32") {
+		t.Fatalf("group: подсеть чужой группы адрес не накрывает, своя - накрывает: %v", group)
+	}
+	all := setup("all")
+	if has(all, "151.101.1.1/32") {
+		t.Fatalf("all: подсеть включённой чужой группы накрывает адрес: %v", all)
+	}
+	if !has(all, "93.184.216.34/32") {
+		t.Fatalf("all: подсеть выключенной группы не должна накрывать: %v", all)
+	}
+	if has(all, "20.1.2.3/32") {
+		t.Fatalf("all: своя подсеть накрывает по-прежнему: %v", all)
+	}
+}

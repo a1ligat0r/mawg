@@ -80,6 +80,72 @@ func (l *Learned) Observe(group, cidr, name string, lastSeen int64) {
 	}
 }
 
+// SetClock подменяет часы age-out (тесты).
+func (l *Learned) SetClock(c func() time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.clock = c
+}
+
+// ObserveStable - как Observe, но при полной группе адрес не новее самого
+// давнего в ней не принимается (а не вытесняет его). Источник, который каждый
+// тик отдаёт всё своё состояние целиком (AdGuard Home), иначе гонял бы набор над
+// потолком туда-сюда: давние адреса дампа каждый тик вытесняли бы друг друга.
+func (l *Learned) ObserveStable(group, cidr, name string, lastSeen int64) {
+	if group == "" || cidr == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	addrs, ok := l.groups[group]
+	if !ok {
+		addrs = map[string]learnedEntry{}
+		l.groups[group] = addrs
+	}
+	if old, ok := addrs[cidr]; ok {
+		if lastSeen > old.lastSeen {
+			addrs[cidr] = learnedEntry{name: name, lastSeen: lastSeen}
+		}
+		return
+	}
+	if len(addrs) >= MaxPerGroup {
+		var oldest string
+		var oldestTS int64
+		first := true
+		for c, e := range addrs {
+			if first || e.lastSeen < oldestTS || (e.lastSeen == oldestTS && c < oldest) {
+				oldest, oldestTS, first = c, e.lastSeen, false
+			}
+		}
+		if lastSeen <= oldestTS {
+			return // давнее всего, что уже есть: места нет
+		}
+		delete(addrs, oldest)
+	}
+	addrs[cidr] = learnedEntry{name: name, lastSeen: lastSeen}
+}
+
+// Prune - оставить только то, для чего keep вернул true (группа, cidr, имя);
+// возвращает сколько снято. Нужна, когда «живёт ли адрес» зависит не только от
+// матчера группы (например, его накрыла подсеть пользователя).
+func (l *Learned) Prune(keep func(group, cidr, name string) bool) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for g, addrs := range l.groups {
+		for c, e := range addrs {
+			if !keep(g, c, e.name) {
+				delete(addrs, c)
+				n++
+			}
+		}
+		if len(addrs) == 0 {
+			delete(l.groups, g)
+		}
+	}
+	return n
+}
+
 // Expire - снять адреса старше AgeOut; возвращает сколько сняло.
 func (l *Learned) Expire() int {
 	cut := l.clock().Add(-AgeOut).Unix()

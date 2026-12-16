@@ -504,26 +504,120 @@ func TestAghWorkerGroupCapStableUnderReordering(t *testing.T) {
 	}
 }
 
-// Что коллектор забыл (TTL, вытеснение), уходит из группы после окна
-// антиспама, а не суточным age-out.
-func TestAghWorkerFullDumpRemovesForgotten(t *testing.T) {
+// Правило sniq: адрес живёт сутки с последнего замечания. Коллектор забыл пару
+// (его таблица ограничена, он перезапускался) - это не повод снимать правило:
+// иначе оно умирало бы раньше суток. Снимает только age-out от метки времени из журнала.
+func TestAghWorkerRuleLivesADayAfterLastSeenEvenIfCollectorForgot(t *testing.T) {
 	c, url := newCollector(t)
-	now := time.Now().Unix()
-	c.set(entry("a.example.com", "93.184.216.34", now), entry("b.example.com", "93.184.216.35", now))
+	base := time.Now()
+	c.set(entry("a.example.com", "93.184.216.34", base.Unix()), entry("b.example.com", "93.184.216.35", base.Unix()))
 	_, mtURL, state, _ := aghStands(t)
 	w, _ := newTestAghWorker(t, url, mtURL)
+	at := func(d time.Duration) {
+		now := base.Add(d)
+		w.learned.SetClock(func() time.Time { return now })
+		w.mu.Lock()
+		w.now = func() time.Time { return now }
+		w.mu.Unlock()
+	}
 	w.tick(context.Background())
 	if got := aghManagedRules((*state)[0]); len(got) != 2 {
 		t.Fatalf("выучено: %v", got)
 	}
-	c.set(entry("a.example.com", "93.184.216.34", now))
+
+	// коллектор забыл b (вытеснение/перезапуск): через окно антиспама правило на месте
+	c.set(entry("a.example.com", "93.184.216.34", base.Unix()))
+	at(5 * time.Minute)
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 2 {
+		t.Fatalf("то, что забыл коллектор, живёт сутки с последнего замечания: %v", got)
+	}
+	// 23 часа спустя - живо; 25 часов - age-out
+	at(23 * time.Hour)
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 2 {
+		t.Fatalf("через 23 ч адреса живы: %v", got)
+	}
+	at(25 * time.Hour)
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 0 {
+		t.Fatalf("через 25 ч без новых запросов адреса снимаются: %v", got)
+	}
+}
+
+// Новый запрос (метка из журнала сдвинулась) продлевает жизнь: сутки считаются
+// от ПОСЛЕДНЕГО замечания, а не от первого.
+func TestAghWorkerRequeryExtendsLifetime(t *testing.T) {
+	c, url := newCollector(t)
+	base := time.Now()
+	c.set(entry("a.example.com", "93.184.216.34", base.Unix()))
+	_, mtURL, state, _ := aghStands(t)
+	w, _ := newTestAghWorker(t, url, mtURL)
+	at := func(d time.Duration) {
+		now := base.Add(d)
+		w.learned.SetClock(func() time.Time { return now })
+		w.mu.Lock()
+		w.now = func() time.Time { return now }
+		w.mu.Unlock()
+	}
+	w.tick(context.Background())
+
+	at(20 * time.Hour) // адрес запросили снова
+	c.set(entry("a.example.com", "93.184.216.34", base.Add(20*time.Hour).Unix()))
+	w.tick(context.Background())
+
+	c.set()            // коллектор всё забыл
+	at(30 * time.Hour) // 30 ч от первого замечания, но всего 10 ч от последнего
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 1 {
+		t.Fatalf("повторный запрос продлевает жизнь на сутки: %v", got)
+	}
+	at(46 * time.Hour) // 26 ч от последнего
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 0 {
+		t.Fatalf("через сутки после последнего замечания снимается: %v", got)
+	}
+}
+
+// Группа заполнена (256 адресов), коллектор перезапустился и в дампе остались только
+// более старые адреса: они не должны вытеснять свежие, которые у mawg уже выучены.
+func TestAghWorkerFullGroupRejectsOlderStragglers(t *testing.T) {
+	c, url := newCollector(t)
+	now := time.Now().Unix()
+	mk := func(from, to int) []map[string]any {
+		var out []map[string]any
+		for i := from; i < to; i++ {
+			out = append(out, entry(fmt.Sprintf("v%d.example.com", i), fmt.Sprintf("20.%d.%d.1", i/250, i%250), now-int64(1000-i)*60))
+		}
+		return out
+	}
+	c.set(mk(100, 356)...) // 256 адресов: ровно потолок группы
+	_, mtURL, state, _ := aghStands(t)
+	w, _ := newTestAghWorker(t, url, mtURL)
+	w.tick(context.Background())
+	before := aghManagedRules((*state)[0])
+	if len(before) != 256 {
+		t.Fatalf("группа заполнена: %d", len(before))
+	}
+
+	c.set(mk(0, 100)...) // коллектор «забыл» свежие, остались только давние
 	base := time.Now()
 	w.mu.Lock()
 	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
 	w.mu.Unlock()
 	w.tick(context.Background())
-	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "93.184.216.34/32" {
-		t.Fatalf("забытый коллектором адрес должен уйти: %v", got)
+	after := aghManagedRules((*state)[0])
+	if len(after) != 256 {
+		t.Fatalf("набор изменился: %d", len(after))
+	}
+	set := map[string]bool{}
+	for _, a := range after {
+		set[a] = true
+	}
+	for _, b := range before {
+		if !set[b] {
+			t.Fatalf("давний адрес вытеснил свежий выученный: пропал %s", b)
+		}
 	}
 }
 

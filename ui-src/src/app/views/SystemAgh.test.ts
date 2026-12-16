@@ -152,4 +152,16 @@ describe('SystemAgh (модульная схема)', () => {
     await flushPromises()
     expect(w.find('.psel-btn').text()).toContain('Все группы')
   })
+
+  it('логин и пароль AGH стоят в одной строке', async () => {
+    stubApi({ ...base, installed: true, healthy: true, aghUrl: 'http://192.168.1.2:3000' })
+    const w = mount(SystemAgh, { props })
+    await flushPromises()
+    const row = w.find('.access-creds')
+    expect(row.exists()).toBe(true)
+    expect(row.find('input[type="password"]').exists()).toBe(true)
+    expect(row.findAll('input').length).toBe(2) // логин и пароль в одном контейнере-строке
+    expect(row.text()).toContain('Логин AGH')
+    expect(row.text()).toContain('Пароль AGH')
+  })
 })

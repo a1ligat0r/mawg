@@ -226,8 +226,10 @@ async function upload(e: Event): Promise<void> {
     <div class="access">
       <UiInput v-model="aghURL" label="Адрес AdGuard Home (без пути)" mono placeholder="http://192.168.1.2:3000" class="access-url" />
       <UiHint text="Протокол, IP/домен и порт (только http://). Путь /control/querylog добавляется автоматически." />
-      <UiInput v-model="username" label="Логин AGH" placeholder="пользователь AdGuard Home" class="access-auth" />
-      <UiInput v-model="password" type="password" label="Пароль AGH" placeholder="пусто — не менять" class="access-auth" />
+      <div class="access-creds">
+        <UiInput v-model="username" label="Логин AGH" placeholder="пользователь AdGuard Home" />
+        <UiInput v-model="password" type="password" label="Пароль AGH" placeholder="пусто — не менять" />
+      </div>
       <UiButton variant="primary" :busy="saving" @click="save(password || null)">Сохранить настройки AGH</UiButton>
       <UiButton v-if="status?.authConfigured" :disabled="saving" @click="save('')">Очистить авторизацию</UiButton>
     </div>
@@ -255,5 +257,8 @@ async function upload(e: Event): Promise<void> {
 .hint{font-size:12px;color:var(--dim);margin:5px 0 10px}.pollhint{font-size:11px;color:var(--dim);margin:4px 0 8px;overflow-wrap:anywhere}.pollhint.pollerr{color:var(--warn)}
 .toggle{display:flex;align-items:center;gap:7px;margin-top:8px;font-size:12px}
 .access{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin-top:8px}
-.access-url{flex:1 1 320px}.access-auth{flex:1 1 160px}
+.access-url{flex:1 1 320px}
+/* логин и пароль - всегда в одной строке (две равные колонки), в том числе на узком экране */
+.access-creds{flex:1 1 100%;display:grid;grid-template-columns:1fr 1fr;gap:10px;min-width:0}
+.access-creds > *{min-width:0}
 </style>

@@ -6,11 +6,14 @@ package rotator
 // надзор за демоном: healthz болен несколько тиков подряд при включённой
 // интеграции - рестарт init-скриптом с бюджетом в час (как healMagitrickle).
 //
-// Дамп коллектора - всегда полный снимок (full=true), поэтому выученное
-// каждый тик пересобирается с нуля в детерминированном порядке (самые давние
-// первыми: потолок группы выталкивает давнее). Набор не дёргается, пока не
-// изменились сами DNS-данные, а то, что коллектор забыл (TTL, вытеснение),
-// уходит сразу, а не суточным age-out.
+// Выученное накапливается (правило sniq: адрес живёт сутки с последнего
+// замечания, метка - время запроса из журнала AdGuard Home, она освежается с
+// каждым новым запросом). Дамп коллектора - полный снимок его таблицы, но таблица
+// коллектора ограничена (вытеснение, перезапуск), поэтому «коллектор забыл» не
+// значит «снять»: так правила умирали бы раньше суток. Снимает только age-out,
+// правило группы, которое перестало матчить имя, и подсеть пользователя,
+// накрывшая адрес. Порядок строк дампа не влияет на результат: обработка по
+// возрастанию времени, а адрес давнее всех в полной группе не принимается.
 
 import (
 	"context"
@@ -375,18 +378,24 @@ func (w *aghWorker) poll(ctx context.Context) {
 		return a.CIDR < b.CIDR
 	})
 	w.mu.Lock()
-	if dump.Full {
-		w.learned.Reset()
-	}
 	for _, e := range entries {
 		for _, t := range targets {
 			if t.matcher.Match(e.Name) && !t.covered(e.CIDR) {
-				w.learned.Observe(t.id, e.CIDR, e.Name, e.LastSeen)
+				w.learned.ObserveStable(t.id, e.CIDR, e.Name, e.LastSeen)
 			}
 		}
 	}
 	w.mu.Unlock()
 
+	// живёт, пока имя матчится правилами группы и адрес не накрыт подсетью пользователя
+	byID := make(map[string]aghTarget, len(targets))
+	for _, t := range targets {
+		byID[t.id] = t
+	}
+	w.learned.Prune(func(group, cidr, name string) bool {
+		t, ok := byID[group]
+		return ok && t.matcher.Match(name) && !t.covered(cidr)
+	})
 	w.learned.Expire()
 	w.syncLearned(ctx, w.learned.Snapshot())
 }

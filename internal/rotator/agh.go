@@ -73,6 +73,9 @@ type aghWorker struct {
 	// антиспам-окно записи: что последний раз ушло в MT и когда
 	lastSynced map[string][]string
 	lastSyncAt time.Time
+	// topWins - побеждает ли верхняя группа списка (форк MagiTrickle rev25+) или нижняя
+	// (rev24 и апстрим); подменяется в тестах
+	topWins func() bool
 	// now подменяется в тестах
 	now func() time.Time
 }
@@ -85,6 +88,7 @@ func newAghWorker(st *store.Store, mt *magitrickle.Client, casc *cascade.Manager
 		learned:     sniq.NewLearned(),
 		skippedSeen: map[string]bool{},
 		now:         time.Now,
+		topWins:     func() bool { return magitrickle.OrderPriorityActive != nil && magitrickle.OrderPriorityActive() },
 	}
 	enabled, url, _ := st.AghSettings()
 	w.enabled = enabled
@@ -291,10 +295,15 @@ func (t aghTarget) covered(cidr string) bool {
 
 // aghUserSubnets - включённые IPv4 subnet-правила группы, заведённые
 // пользователем (managed-правила agh и sniq не в счёт).
-func aghUserSubnets(g magitrickle.Group) []netip.Prefix {
+func aghUserSubnets(g magitrickle.Group) []netip.Prefix { return aghCoverSubnets(g, false) }
+
+// aghCoverSubnets - то же, но при withSniq в счёт идут и /32 от sniq: в режиме «все
+// группы» адрес, который другая группа уже держит через sniq, не дублируется.
+// Собственные правила agh не считаются никогда (иначе адрес накрывал бы сам себя).
+func aghCoverSubnets(g magitrickle.Group, withSniq bool) []netip.Prefix {
 	var out []netip.Prefix
 	for _, r := range g.Rules {
-		if !r.Enable || r.Type != "subnet" || r.Name == cascade.AghRuleName || r.Name == cascade.SniqRuleName {
+		if !r.Enable || r.Type != "subnet" || r.Name == cascade.AghRuleName || (r.Name == cascade.SniqRuleName && !withSniq) {
 			continue
 		}
 		p, err := netip.ParsePrefix(r.Rule)
@@ -339,11 +348,12 @@ func (w *aghWorker) poll(ctx context.Context) {
 	// Чьи подсети пользователя накрывают адрес: "group" - группы, где сработал
 	// домен; "all" - любой включённой группы (подсеть чужой группы тоже
 	// считается «уже маршрутизируется»).
+	scopeAll := w.store.AghCoverScope() == store.AghCoverAll
 	var allCover []netip.Prefix
-	if w.store.AghCoverScope() == store.AghCoverAll {
+	if scopeAll {
 		for _, g := range groups {
 			if g.Enable && !cascade.AghSkipGroup(g.Name) {
-				allCover = append(allCover, aghUserSubnets(g)...)
+				allCover = append(allCover, aghCoverSubnets(g, true)...)
 			}
 		}
 	}
@@ -377,15 +387,67 @@ func (w *aghWorker) poll(ctx context.Context) {
 		}
 		return a.CIDR < b.CIDR
 	})
-	w.mu.Lock()
-	for _, e := range entries {
-		for _, t := range targets {
-			if t.matcher.Match(e.Name) && !t.covered(e.CIDR) {
-				w.learned.ObserveStable(t.id, e.CIDR, e.Name, e.LastSeen)
+	// В режиме «все группы» адрес пишется ровно в одну группу - самую приоритетную из тех,
+	// что его держат (на форке rev25+ побеждает верхняя, на rev24 и апстриме нижняя):
+	// в остальных он никогда не сработает, это просто дубль правила.
+	const worst = 1 << 30
+	rank := map[string]int{}
+	if scopeAll {
+		top := w.topWins != nil && w.topWins()
+		for i, t := range targets {
+			if top {
+				rank[t.id] = i
+			} else {
+				rank[t.id] = len(targets) - 1 - i
 			}
 		}
 	}
+	rankOf := func(id string) int {
+		if r, ok := rank[id]; ok {
+			return r
+		}
+		return worst
+	}
+	// победитель по уже выученному: адрес, который держит более приоритетная группа, не
+	// нужно писать менее приоритетной (иначе сначала запишем дубль, а потом снимем)
+	holder := map[string]string{}
+	holdFrom := func(snap map[string][]string) {
+		for gid, list := range snap {
+			for _, c := range list {
+				if cur, ok := holder[c]; !ok || rankOf(gid) < rankOf(cur) || (rankOf(gid) == rankOf(cur) && gid < cur) {
+					holder[c] = gid
+				}
+			}
+		}
+	}
+	if scopeAll {
+		holdFrom(w.learned.Snapshot())
+	}
+	w.mu.Lock()
+	for _, e := range entries {
+		for _, t := range targets {
+			if !t.matcher.Match(e.Name) || t.covered(e.CIDR) {
+				continue
+			}
+			if scopeAll {
+				if h, ok := holder[e.CIDR]; ok && h != t.id && rankOf(h) < rankOf(t.id) {
+					continue // адрес уже у более приоритетной группы
+				}
+				holder[e.CIDR] = t.id
+			}
+			w.learned.ObserveStable(t.id, e.CIDR, e.Name, e.LastSeen)
+		}
+	}
 	w.mu.Unlock()
+
+	// итоговый победитель на адрес: остальные группы (прежний выученный дубль, смена режима,
+	// смена порядка групп) его теряют
+	winner := map[string]string{}
+	if scopeAll {
+		holder = map[string]string{}
+		holdFrom(w.learned.Snapshot())
+		winner = holder
+	}
 
 	// живёт, пока имя матчится правилами группы и адрес не накрыт подсетью пользователя
 	byID := make(map[string]aghTarget, len(targets))
@@ -394,7 +456,13 @@ func (w *aghWorker) poll(ctx context.Context) {
 	}
 	w.learned.Prune(func(group, cidr, name string) bool {
 		t, ok := byID[group]
-		return ok && t.matcher.Match(name) && !t.covered(cidr)
+		if !ok || !t.matcher.Match(name) || t.covered(cidr) {
+			return false
+		}
+		if scopeAll && winner[cidr] != group {
+			return false // этот адрес ведёт более приоритетная группа
+		}
+		return true
 	})
 	w.learned.Expire()
 	w.syncLearned(ctx, w.learned.Snapshot())

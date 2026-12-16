@@ -758,3 +758,129 @@ func TestAghWorkerCoverScopeSwitch(t *testing.T) {
 		t.Fatalf("all: своя подсеть накрывает по-прежнему: %v", all)
 	}
 }
+
+// ---- один адрес - одно правило agh в режиме «все группы» ----
+
+func dupStand(t *testing.T, scope string, topWins bool) (*aghWorker, *collector, *[]magitrickle.Group, *store.Store) {
+	t.Helper()
+	c, url := newCollector(t)
+	_, mtURL, state, _ := aghStands(t)
+	*state = append(*state, magitrickle.Group{ID: "g2", Name: "вторая", Interface: "wg1", Enable: true,
+		Rules: []magitrickle.Rule{{ID: "n2", Type: "namespace", Rule: "other.org", Enable: true}}})
+	w, st := newTestAghWorker(t, url, mtURL)
+	w.topWins = func() bool { return topWins }
+	if scope != "" {
+		if err := st.SetAghCoverScope(scope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w, c, state, st
+}
+
+func hasRule(g magitrickle.Group, cidr string) bool {
+	for _, r := range aghManagedRules(g) {
+		if r == cidr {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAghWorkerAllScopeWritesAddressToOneGroupOnly(t *testing.T) {
+	now := time.Now().Unix()
+	shared := "93.184.216.34"
+	dump := []map[string]any{
+		entry("a.example.com", shared, now), entry("b.other.org", shared, now),
+		entry("c.example.com", "151.101.1.1", now), entry("d.other.org", "20.5.6.7", now),
+	}
+	cases := []struct {
+		name           string
+		scope          string
+		topWins        bool
+		wantG1, wantG2 map[string]bool
+	}{
+		{"all, верхняя побеждает (rev25+)", "all", true,
+			map[string]bool{shared + "/32": true, "151.101.1.1/32": true}, map[string]bool{"20.5.6.7/32": true}},
+		{"all, нижняя побеждает (rev24/апстрим)", "all", false,
+			map[string]bool{"151.101.1.1/32": true}, map[string]bool{shared + "/32": true, "20.5.6.7/32": true}},
+		{"group - у каждой группы домена свой экземпляр", "group", true,
+			map[string]bool{shared + "/32": true, "151.101.1.1/32": true}, map[string]bool{shared + "/32": true, "20.5.6.7/32": true}},
+	}
+	for _, c := range cases {
+		w, col, state, _ := dupStand(t, c.scope, c.topWins)
+		col.set(dump...)
+		w.tick(context.Background())
+		check := func(g magitrickle.Group, want map[string]bool) {
+			got := aghManagedRules(g)
+			if len(got) != len(want) {
+				t.Errorf("%s: %s: %v, ждали %v", c.name, g.ID, got, want)
+				return
+			}
+			for _, r := range got {
+				if !want[r] {
+					t.Errorf("%s: %s: лишнее %s в %v", c.name, g.ID, r, got)
+				}
+			}
+		}
+		check((*state)[0], c.wantG1)
+		check((*state)[1], c.wantG2)
+	}
+}
+
+// Уже записанные дубли (режим «группа» или более ранняя версия) убираются при переходе на
+// «все группы»: остаётся приоритетная группа.
+func TestAghWorkerAllScopeRemovesExistingDuplicates(t *testing.T) {
+	now := time.Now().Unix()
+	w, col, state, st := dupStand(t, "group", true)
+	col.set(entry("a.example.com", "93.184.216.34", now), entry("b.other.org", "93.184.216.34", now))
+	w.tick(context.Background())
+	if !hasRule((*state)[0], "93.184.216.34/32") || !hasRule((*state)[1], "93.184.216.34/32") {
+		t.Fatalf("в режиме group дубль есть в обеих группах: %v / %v", aghManagedRules((*state)[0]), aghManagedRules((*state)[1]))
+	}
+	if err := st.SetAghCoverScope("all"); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(context.Background())
+	if !hasRule((*state)[0], "93.184.216.34/32") || hasRule((*state)[1], "93.184.216.34/32") {
+		t.Fatalf("после перехода на all адрес только у верхней группы: %v / %v", aghManagedRules((*state)[0]), aghManagedRules((*state)[1]))
+	}
+}
+
+// Адрес держит приоритетная группа, даже когда в журнале его теперь запрашивает только
+// домен менее приоритетной: сутки с последнего замечания идут и для неё, дубль не нужен.
+func TestAghWorkerAllScopeHolderKeepsAddress(t *testing.T) {
+	now := time.Now().Unix()
+	w, col, state, _ := dupStand(t, "all", true)
+	col.set(entry("a.example.com", "93.184.216.34", now))
+	w.tick(context.Background())
+	col.set(entry("b.other.org", "93.184.216.34", now+60)) // теперь только домен второй группы
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(context.Background())
+	if !hasRule((*state)[0], "93.184.216.34/32") || hasRule((*state)[1], "93.184.216.34/32") {
+		t.Fatalf("адрес остаётся у держателя, дубля нет: %v / %v", aghManagedRules((*state)[0]), aghManagedRules((*state)[1]))
+	}
+}
+
+// /32 от sniq в другой группе в режиме «все группы» тоже считается «уже есть».
+func TestAghWorkerAllScopeCountsSniqRulesOfOtherGroups(t *testing.T) {
+	now := time.Now().Unix()
+	for _, c := range []struct {
+		scope string
+		want  bool
+	}{{"all", false}, {"group", true}} {
+		w, col, state, _ := dupStand(t, c.scope, true)
+		(*state)[0].Rules = append((*state)[0].Rules, magitrickle.Rule{ID: "sq", Type: "subnet", Rule: "93.184.216.34/32", Name: "sniq", Enable: true})
+		col.set(entry("b.other.org", "93.184.216.34", now))
+		w.tick(context.Background())
+		if got := hasRule((*state)[1], "93.184.216.34/32"); got != c.want {
+			t.Errorf("scope %s: адрес во второй группе = %v, ждали %v", c.scope, got, c.want)
+		}
+	}
+}

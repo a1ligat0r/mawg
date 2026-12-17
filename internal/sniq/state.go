@@ -103,8 +103,13 @@ func (l *Learned) ObserveStable(group, cidr, name string, lastSeen int64) {
 		l.groups[group] = addrs
 	}
 	if old, ok := addrs[cidr]; ok {
-		if lastSeen > old.lastSeen {
+		switch {
+		case lastSeen > old.lastSeen:
 			addrs[cidr] = learnedEntry{name: name, lastSeen: lastSeen}
+		case old.name == "" && name != "":
+			// адрес подхвачен из уже записанного правила (имени нет): первое настоящее
+			// наблюдение даёт имя, время жизни не сокращается
+			addrs[cidr] = learnedEntry{name: name, lastSeen: old.lastSeen}
 		}
 		return
 	}

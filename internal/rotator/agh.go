@@ -73,6 +73,8 @@ type aghWorker struct {
 	// антиспам-окно записи: что последний раз ушло в MT и когда
 	lastSynced map[string][]string
 	lastSyncAt time.Time
+	// seeded - выученное уже заполнено правилами agh из MagiTrickle (один раз за жизнь воркера)
+	seeded bool
 	// topWins - побеждает ли верхняя группа списка (форк MagiTrickle rev25+) или нижняя
 	// (rev24 и апстрим); подменяется в тестах
 	topWins func() bool
@@ -362,6 +364,11 @@ func (w *aghWorker) poll(ctx context.Context) {
 		if cascade.AghSkipGroup(g.Name) {
 			continue
 		}
+		if scopeAll && !g.Enable {
+			// выключенная группа (например, пул ушёл в фоллбек) не маршрутизирует: адрес,
+			// отданный ей как «самой приоритетной», остался бы без маршрута
+			continue
+		}
 		m := sniq.BuildMatcher(g.Rules)
 		if m.Empty() {
 			w.noteSkipped(g.Name, m.Skipped)
@@ -373,6 +380,8 @@ func (w *aghWorker) poll(ctx context.Context) {
 		}
 		targets = append(targets, aghTarget{id: g.ID, matcher: m, cover: cover})
 	}
+
+	w.seedFromMagiTrickle(groups, targets)
 
 	// самые давние первыми: Observe выталкивает самый давний, потолок группы
 	// оставляет самые свежие, порядок строк дампа не влияет на результат
@@ -456,7 +465,11 @@ func (w *aghWorker) poll(ctx context.Context) {
 	}
 	w.learned.Prune(func(group, cidr, name string) bool {
 		t, ok := byID[group]
-		if !ok || !t.matcher.Match(name) || t.covered(cidr) {
+		if !ok || t.covered(cidr) {
+			return false
+		}
+		// пустое имя - адрес подхвачен из записанного правила и ещё не встречался в журнале
+		if name != "" && !t.matcher.Match(name) {
 			return false
 		}
 		if scopeAll && winner[cidr] != group {
@@ -545,4 +558,38 @@ func (w *aghWorker) teardown() {
 	w.learned.Reset()
 	w.lastSynced = nil
 	w.mu.Unlock()
+}
+
+// seedFromMagiTrickle: после перезапуска mawg выученное пусто, а правила agh уже стоят в
+// MagiTrickle. Без подхвата всё, что коллектор успел забыть (таблица ограничена), сняло бы
+// первым же синком раньше суток. Подхваченным адресам ставится время «сейчас»: они живут
+// сутки с перезапуска, а настоящий запрос из журнала даст имя. Лучше лишние сутки старого
+// маршрута, чем потерянный. Один раз за жизнь воркера (смена адреса AdGuard Home
+// выученное сбрасывает, подхватывать заново нельзя).
+func (w *aghWorker) seedFromMagiTrickle(groups []magitrickle.Group, targets []aghTarget) {
+	w.mu.Lock()
+	done := w.seeded
+	w.seeded = true
+	w.mu.Unlock()
+	if done {
+		return
+	}
+	isTarget := map[string]bool{}
+	for _, t := range targets {
+		isTarget[t.id] = true
+	}
+	now := w.now().Unix()
+	for _, g := range groups {
+		if !isTarget[g.ID] {
+			continue
+		}
+		for _, r := range g.Rules {
+			if r.Name != cascade.AghRuleName || r.Type != "subnet" || !r.Enable {
+				continue
+			}
+			if p, err := netip.ParsePrefix(r.Rule); err == nil && p.Addr().Is4() && p.Bits() == 32 {
+				w.learned.ObserveStable(g.ID, r.Rule, "", now)
+			}
+		}
+	}
 }

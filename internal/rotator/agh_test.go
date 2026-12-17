@@ -884,3 +884,92 @@ func TestAghWorkerAllScopeCountsSniqRulesOfOtherGroups(t *testing.T) {
 		}
 	}
 }
+
+// ---- перезапуск mawg и выключенные группы ----
+
+// mawg перезапущен (обновление), коллектор жив, но успел забыть пару (его таблица
+// ограничена). Правило agh, которому ещё нет суток, не должно пропасть: новый воркер
+// подхватывает уже записанные в MagiTrickle правила.
+func TestAghWorkerRestartKeepsRulesCollectorForgot(t *testing.T) {
+	c, url := newCollector(t)
+	now := time.Now().Unix()
+	c.set(entry("a.example.com", "93.184.216.34", now), entry("b.example.com", "93.184.216.35", now-20*3600))
+	_, mtURL, state, _ := aghStands(t)
+	w, _ := newTestAghWorker(t, url, mtURL)
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 2 {
+		t.Fatalf("подготовка: %v", got)
+	}
+	c.set(entry("a.example.com", "93.184.216.34", now)) // коллектор забыл b
+	w2, _ := newTestAghWorker(t, url, mtURL)            // «перезапуск mawg»
+	w2.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 2 {
+		t.Fatalf("после перезапуска mawg пропало правило, которому ещё нет суток: %v", got)
+	}
+	// подхваченное не вечно: сутки с перезапуска без новых запросов - и оно снимается
+	base := time.Now()
+	at := func(d time.Duration) {
+		n := base.Add(d)
+		w2.learned.SetClock(func() time.Time { return n })
+		w2.mu.Lock()
+		w2.now = func() time.Time { return n }
+		w2.mu.Unlock()
+	}
+	at(23 * time.Hour)
+	w2.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 2 {
+		t.Fatalf("через 23 ч подхваченное живо: %v", got)
+	}
+	c.set(entry("a.example.com", "93.184.216.34", base.Add(24*time.Hour).Unix())) // a запрашивают и сейчас
+	at(25 * time.Hour)
+	w2.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "93.184.216.34/32" {
+		t.Fatalf("через 25 ч забытое снимается, живое (его запрашивают) остаётся: %v", got)
+	}
+}
+
+// Смена адреса AdGuard Home - это другой источник: правила прежнего не подхватываются заново.
+func TestAghWorkerSourceChangeDoesNotResurrectOldRules(t *testing.T) {
+	c, url := newCollector(t)
+	c.set(entry("a.example.com", "93.184.216.34", time.Now().Unix()))
+	_, mtURL, state, _ := aghStands(t)
+	w, st := newTestAghWorker(t, url, mtURL)
+	w.tick(context.Background())
+	if len(aghManagedRules((*state)[0])) != 1 {
+		t.Fatal("подготовка")
+	}
+	c2, url2 := newCollector(t) // другой коллектор с пустой таблицей
+	_ = c2
+	if err := st.SetAghSettings(true, url2, "http://agh2.test", ""); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(context.Background())
+	if got := aghManagedRules((*state)[0]); len(got) != 0 {
+		t.Fatalf("правила прежнего источника не должны жить дальше: %v", got)
+	}
+}
+
+// Режим «все группы»: выключенная группа (пул ушёл в фоллбек) не получает адрес; когда
+// приоритетную выключают, адрес переезжает к включённой группе.
+func TestAghWorkerAllScopeSkipsDisabledGroupAndFailsOver(t *testing.T) {
+	now := time.Now().Unix()
+	w, col, state, _ := dupStand(t, "all", true)
+	col.set(entry("a.example.com", "93.184.216.34", now), entry("b.other.org", "93.184.216.34", now))
+	w.tick(context.Background())
+	if !hasRule((*state)[0], "93.184.216.34/32") || hasRule((*state)[1], "93.184.216.34/32") {
+		t.Fatalf("обе включены: победила верхняя: %v / %v", aghManagedRules((*state)[0]), aghManagedRules((*state)[1]))
+	}
+	(*state)[0].Enable = false // пул верхней группы ушёл в фоллбек
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(context.Background())
+	if hasRule((*state)[0], "93.184.216.34/32") || !hasRule((*state)[1], "93.184.216.34/32") {
+		t.Fatalf("верхняя выключена: адрес у включённой второй: %v / %v", aghManagedRules((*state)[0]), aghManagedRules((*state)[1]))
+	}
+}

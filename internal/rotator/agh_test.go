@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -357,6 +358,11 @@ type collector struct {
 	filterCode  int
 	dumps       int32
 	shuffleSeed int64
+	// фильтр доменов: api > 0 включает /version, /stats и PUT /domain-filter у стенда
+	api          int
+	activeRev    string
+	domainBodies []string
+	domainCode   int
 }
 
 func newCollector(t *testing.T) (*collector, string) {
@@ -376,6 +382,41 @@ func newCollector(t *testing.T) (*collector, string) {
 			c.mu.Lock()
 			c.filterPuts = append(c.filterPuts, string(b))
 			code := c.filterCode
+			c.mu.Unlock()
+			w.WriteHeader(code)
+		case "/api/v1/version":
+			c.mu.Lock()
+			api := c.api
+			c.mu.Unlock()
+			if api == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprintf(w, `{"name":"agh-for-mawg","version":"test","api":%d}`, api)
+		case "/api/v1/stats":
+			c.mu.Lock()
+			api, rev := c.api, c.activeRev
+			c.mu.Unlock()
+			if api == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprintf(w, `{"poll_ok":1,"domain_filter":{"mode":"list","patterns":1,"rev":%q}}`, rev)
+		case "/api/v1/domain-filter":
+			b, _ := io.ReadAll(r.Body)
+			c.mu.Lock()
+			c.domainBodies = append(c.domainBodies, string(b))
+			code := c.domainCode
+			if code == 0 {
+				code = 200
+			}
+			if code == 200 {
+				for _, ln := range strings.Split(string(b), "\n") {
+					if strings.HasPrefix(ln, "rev ") {
+						c.activeRev = strings.TrimPrefix(ln, "rev ")
+					}
+				}
+			}
 			c.mu.Unlock()
 			w.WriteHeader(code)
 		case "/api/v1/dump":
@@ -971,5 +1012,156 @@ func TestAghWorkerAllScopeSkipsDisabledGroupAndFailsOver(t *testing.T) {
 	w.tick(context.Background())
 	if hasRule((*state)[0], "93.184.216.34/32") || !hasRule((*state)[1], "93.184.216.34/32") {
 		t.Fatalf("верхняя выключена: адрес у включённой второй: %v / %v", aghManagedRules((*state)[0]), aghManagedRules((*state)[1]))
+	}
+}
+
+// ---- фильтр доменов демона ----
+
+func (c *collector) domainPuts() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.domainBodies...)
+}
+
+func eventsOf(st *store.Store, kind string) (n int) {
+	for _, e := range st.Events() {
+		if e.Pool == "agh" && e.Kind == kind {
+			n++
+		}
+	}
+	return
+}
+
+func filterStand(t *testing.T) (*aghWorker, *collector, *[]magitrickle.Group, *store.Store) {
+	t.Helper()
+	c, url := newCollector(t)
+	c.api = 3
+	_, mtURL, state, _ := aghStands(t)
+	w, st := newTestAghWorker(t, url, mtURL)
+	return w, c, state, st
+}
+
+// Фильтр отправляется, когда ревизия у демона расходится с нужной, и не отправляется
+// на ровном месте; новое правило группы меняет фильтр.
+func TestAghWorkerPushesDomainFilterOnlyWhenRevisionDiffers(t *testing.T) {
+	w, c, state, _ := filterStand(t)
+	ctx := context.Background()
+	w.tick(ctx)
+	puts := c.domainPuts()
+	if len(puts) != 1 || !strings.Contains(puts[0], "suffix example.com\n") || strings.Contains(puts[0], "accept-all") || !strings.HasPrefix(puts[0], "rev ") {
+		t.Fatalf("первая отправка: %q", puts)
+	}
+	// regex вне stdlib в группе (zz(?=x)) не выключает фильтр: в mawg он не совпадает ни с чем
+	w.tick(ctx)
+	w.tick(ctx)
+	if n := len(c.domainPuts()); n != 1 {
+		t.Fatalf("ревизия совпала - отправлять нечего: %d", n)
+	}
+	if st := w.status(); st.FilterMode != "list" || st.FilterPatterns != 1 {
+		t.Fatalf("статус: %+v", st)
+	}
+
+	// правило добавили - фильтр изменился
+	(*state)[0].Rules = append((*state)[0].Rules, magitrickle.Rule{ID: "n9", Type: "namespace", Rule: "other.org", Enable: true},
+		magitrickle.Rule{ID: "w9", Type: "wildcard", Rule: "*.googlevideo.com", Enable: true})
+	w.tick(ctx)
+	puts = c.domainPuts()
+	if len(puts) != 2 || !strings.Contains(puts[1], "suffix other.org\n") || !strings.Contains(puts[1], "has googlevideo\n") {
+		t.Fatalf("после нового правила: %q", puts)
+	}
+	// демон перезапустился без файла и забыл фильтр
+	c.mu.Lock()
+	c.activeRev = ""
+	c.mu.Unlock()
+	w.tick(ctx)
+	if n := len(c.domainPuts()); n != 3 {
+		t.Fatalf("демон забыл фильтр - отправить снова: %d", n)
+	}
+}
+
+func TestAghWorkerDomainFilterSettingAndRegex(t *testing.T) {
+	w, c, state, st := filterStand(t)
+	ctx := context.Background()
+	w.tick(ctx)
+	// настройка выключена - демону уходит «принимать всё»
+	if err := st.SetAghDomainFilter(false); err != nil {
+		t.Fatal(err)
+	}
+	w.tick(ctx)
+	puts := c.domainPuts()
+	if len(puts) != 2 || !strings.Contains(puts[1], "accept-all\n") || strings.Contains(puts[1], "suffix") {
+		t.Fatalf("выключено: %q", puts)
+	}
+	if s := w.status(); s.FilterMode != "all" || !strings.Contains(s.FilterReason, "выключен") {
+		t.Fatalf("статус: %+v", s)
+	}
+	st.SetAghDomainFilter(true)
+	w.tick(ctx)
+	if puts = c.domainPuts(); len(puts) != 3 || !strings.Contains(puts[2], "suffix example.com\n") {
+		t.Fatalf("включено снова: %q", puts)
+	}
+	// regex, который mawg умеет: фильтр не выразить - «принимать всё» с причиной
+	(*state)[0].Rules = append((*state)[0].Rules, magitrickle.Rule{ID: "rx", Type: "regex", Rule: `^cdn\d+\.example\.com$`, Enable: true})
+	w.tick(ctx)
+	puts = c.domainPuts()
+	if len(puts) != 4 || !strings.Contains(puts[3], "accept-all\n") {
+		t.Fatalf("regex: %q", puts)
+	}
+	if s := w.status(); s.FilterMode != "all" || !strings.Contains(s.FilterReason, "regex") {
+		t.Fatalf("причина: %+v", s)
+	}
+}
+
+// Старый демон (api < 3) работает как раньше, без фильтра; после его обновления фильтр уходит.
+func TestAghWorkerOldDaemonGetsNoFilterUntilUpgraded(t *testing.T) {
+	w, c, _, _ := filterStand(t)
+	c.mu.Lock()
+	c.api = 2
+	c.mu.Unlock()
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		w.tick(ctx)
+	}
+	if n := len(c.domainPuts()); n != 0 {
+		t.Fatalf("демону api 2 фильтр не отправляется: %d", n)
+	}
+	if st := w.status(); st.FilterMode != "" {
+		t.Fatalf("статус без фильтра: %+v", st)
+	}
+	c.mu.Lock()
+	c.api = 3 // демон обновили
+	c.mu.Unlock()
+	w.tick(ctx)
+	if n := len(c.domainPuts()); n != 1 {
+		t.Fatalf("после обновления демона фильтр отправляется: %d", n)
+	}
+}
+
+// Демон отклонил фильтр: опрос и синк не страдают, повтор на следующем тике, в журнал одно событие.
+func TestAghWorkerDomainFilterRejectionIsNotFatal(t *testing.T) {
+	w, c, state, st := filterStand(t)
+	c.mu.Lock()
+	c.domainCode = 400
+	c.mu.Unlock()
+	c.set(entry("a.example.com", "93.184.216.34", time.Now().Unix()))
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		w.tick(ctx)
+	}
+	if n := len(c.domainPuts()); n != 3 {
+		t.Fatalf("повтор на каждом тике: %d", n)
+	}
+	if got := aghManagedRules((*state)[0]); len(got) != 1 {
+		t.Fatalf("отказ фильтра не должен мешать записи правил: %v", got)
+	}
+	if n := eventsOf(st, "filter"); n != 1 {
+		t.Fatalf("одно и то же сообщение - одно событие, а не по событию на тик: %d", n)
+	}
+	c.mu.Lock()
+	c.domainCode = 200
+	c.mu.Unlock()
+	w.tick(ctx)
+	if puts := c.domainPuts(); len(puts) != 4 {
+		t.Fatalf("после починки фильтр принят: %d", len(puts))
 	}
 }

@@ -203,6 +203,13 @@ func (e *Engine) SetSniqSupervisor(restart func(ctx context.Context) error, binP
 	}
 }
 
+// AghKick просит поллер AdGuard Home опросить демон сейчас (после смены настроек); не блокирует.
+func (e *Engine) AghKick() {
+	if e.aghW != nil {
+		e.aghW.Kick()
+	}
+}
+
 // SetAghSupervisor - надзор за отдельным демоном AdGuard Home collector.
 func (e *Engine) SetAghSupervisor(restart, stop func(ctx context.Context) error, binPresent func() bool) {
 	if e.aghW != nil {

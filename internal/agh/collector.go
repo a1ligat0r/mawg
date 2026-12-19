@@ -30,7 +30,13 @@ type CollectorStats struct {
 	BadEntries      int64  `json:"bad_entries"`
 	LastPoll        int64  `json:"last_poll"`
 	PollError       string `json:"poll_error"`
-	Table           struct {
+	SkippedFiltered int64  `json:"skipped_filtered"`
+	DomainFilter    struct {
+		Mode     string `json:"mode"` // all | list
+		Patterns int64  `json:"patterns"`
+		Rev      string `json:"rev"`
+	} `json:"domain_filter"`
+	Table struct {
 		Names     int64 `json:"names"`
 		Addresses int64 `json:"addresses"`
 		Memory    int64 `json:"memory"`

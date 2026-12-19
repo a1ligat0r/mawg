@@ -164,4 +164,30 @@ describe('SystemAgh (модульная схема)', () => {
     expect(row.text()).toContain('Логин AGH')
     expect(row.text()).toContain('Пароль AGH')
   })
+
+  it('фильтр доменов: состояние в строке статуса и переключатель без остальных полей', async () => {
+    const calls = stubApi({
+      ...base, installed: true, healthy: true, enabled: true, aghUrl: 'http://192.168.1.2:3000', domainFilter: true,
+      filter: { mode: 'list', patterns: 12 }, stats: { poll_attempts: 2, poll_ok: 2, skipped_filtered: 345 },
+    })
+    const w = mount(SystemAgh, { props })
+    await flushPromises()
+    expect(w.text()).toContain('Фильтр доменов: 12 шаблонов, отброшено ответов: 345')
+    const box = w.findAll('input[type="checkbox"]').find(b => (b.element.parentElement?.textContent || '').includes('фильтровать журнал'))!
+    expect((box.element as HTMLInputElement).checked).toBe(true)
+    await box.setValue(false)
+    await flushPromises()
+    const post = calls.find(c => c.method === 'POST' && c.url.endsWith('/agh/settings'))
+    expect(post?.body).toEqual({ domainFilter: false })
+  })
+
+  it('фильтр доменов: режим «принимает всё» с причиной', async () => {
+    stubApi({
+      ...base, installed: true, healthy: true, aghUrl: 'http://192.168.1.2:3000', domainFilter: true,
+      filter: { mode: 'all', patterns: 0, reason: 'regex-правило (^cdn)' },
+    })
+    const w = mount(SystemAgh, { props })
+    await flushPromises()
+    expect(w.text()).toContain('Фильтр доменов: демон принимает всё (regex-правило (^cdn))')
+  })
 })

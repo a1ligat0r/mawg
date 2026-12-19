@@ -108,3 +108,21 @@ func (s *Store) SetAghCoverScope(scope string) error {
 	s.root.Settings.AghCoverScope = v
 	return s.saveLocked(filepath.Join(s.base, "config.json"), s.root)
 }
+
+// AghDomainFilter - просить ли демон хранить только пары, которые могут совпасть с
+// правилами групп (по умолчанию да).
+func (s *Store) AghDomainFilter() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.root.Settings.AghNoDomainFilter
+}
+
+func (s *Store) SetAghDomainFilter(on bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root.Settings.AghNoDomainFilter == !on {
+		return nil
+	}
+	s.root.Settings.AghNoDomainFilter = !on
+	return s.saveLocked(filepath.Join(s.base, "config.json"), s.root)
+}

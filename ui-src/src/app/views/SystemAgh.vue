@@ -10,12 +10,13 @@ const props = defineProps<{ busyId: string; runInstall: (payload: { id: string }
 type Stats = {
   poll_attempts?: number; poll_ok?: number; poll_entries?: number; a_questions?: number; a_answers?: number
   accepted_observations?: number; skipped_blocked?: number; skipped_reserved?: number; skipped_stale?: number
-  bad_entries?: number; poll_error?: string; table?: { names?: number; addresses?: number; memory?: number }
+  bad_entries?: number; skipped_filtered?: number; poll_error?: string; table?: { names?: number; addresses?: number; memory?: number }
 }
 type Status = {
   installed?: boolean; managed?: boolean; enabled: boolean; healthy?: boolean; running?: boolean; manuallyStopped?: boolean
   url: string; aghUrl: string; authConfigured?: boolean; authUsername?: string; arch?: string
   coverScope?: 'group' | 'all'; aghConnectionError?: string
+  domainFilter?: boolean; filter?: { mode?: 'list' | 'all'; patterns?: number; reason?: string }
   outdated?: boolean; stats?: Stats
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string; lastOk?: string
 }
@@ -36,6 +37,7 @@ const archiveInput = ref<HTMLInputElement | null>(null)
 const saving = ref(false)
 const checking = ref(false)
 const coverScope = ref<'group' | 'all'>('group')
+const domainFilter = ref(true)
 const coverOptions: UiSelectOption[] = [
   { value: 'group', label: 'Только группа домена', hint: 'Адрес не пишется, если его уже накрывает подсеть пользователя в группе, где сработал домен. Подсети других групп ничего не решают. Каждая группа домена получает свой экземпляр адреса, дубли между группами возможны.' },
   { value: 'all', label: 'Все группы', hint: 'Адрес пишется один раз: в самую приоритетную группу из тех, где сработал домен. Не пишется, если его уже накрывает подсеть пользователя или правило sniq любой включённой группы.' },
@@ -64,6 +66,7 @@ async function refresh(fill = false): Promise<void> {
       username.value = status.value.authUsername || ''
       enabled.value = status.value.enabled
       coverScope.value = status.value.coverScope === 'all' ? 'all' : 'group'
+      domainFilter.value = status.value.domainFilter !== false
     }
   } catch (e) { push(e instanceof Error ? e.message : 'Не удалось прочитать статус AGH', true) }
   finally { refreshBusy.value = false }
@@ -109,6 +112,24 @@ async function changeScope(v: string): Promise<void> {
     push(e instanceof Error ? e.message : 'Не удалось сохранить настройку', true)
   }
 }
+// Фильтр доменов демона: меняется сразу, остальные поля запроса не передаются.
+async function changeDomainFilter(v: boolean): Promise<void> {
+  const prev = domainFilter.value
+  domainFilter.value = v
+  try {
+    await api('POST', '/agh/settings', { domainFilter: v })
+    push(v ? 'Демон хранит только пары доменов из правил групп' : 'Демон хранит все DNS-ответы')
+  } catch (e) {
+    domainFilter.value = prev
+    push(e instanceof Error ? e.message : 'Не удалось сохранить настройку', true)
+  }
+}
+const filterLine = computed(() => {
+  const f = status.value?.filter
+  if (!f?.mode) return ''
+  if (f.mode === 'list') return `Фильтр доменов: ${f.patterns || 0} шаблонов, отброшено ответов: ${status.value?.stats?.skipped_filtered || 0}`
+  return `Фильтр доменов: демон принимает всё${f.reason ? ' (' + f.reason + ')' : ''}`
+})
 async function runCheck(): Promise<void> {
   if (checking.value) return
   checking.value = true
@@ -208,6 +229,7 @@ async function upload(e: Event): Promise<void> {
     <p v-if="status?.stats?.poll_attempts !== undefined" class="pollhint" :class="{ pollerr: !!status.stats.poll_error }">
       Опрос журнала: {{ status.stats.poll_ok || 0 }}/{{ status.stats.poll_attempts }} успешно · записей: {{ status.stats.poll_entries || 0 }} · A-запросов: {{ status.stats.a_questions || 0 }} · A-ответов: {{ status.stats.a_answers || 0 }} · принятых пар: {{ status.stats.accepted_observations || 0 }}<span v-if="status.stats.skipped_blocked !== undefined"> · пропущено (блокировки AGH, служебные и LAN-адреса, устаревшие): {{ skipped }}</span>
     </p>
+    <p v-if="installed && filterLine" class="pollhint">{{ filterLine }}</p>
     <div v-if="installed && status?.aghConnectionError" class="coreerr">{{ status.aghConnectionError }}</div>
     <div v-if="status?.enabled && installed && status?.lastError" class="coreerr">{{ status.lastError }}</div>
     <div v-if="check?.error" class="coreerr">{{ check.error }}</div>
@@ -242,6 +264,7 @@ async function upload(e: Event): Promise<void> {
       <UiSelect :model-value="coverScope" label="Подсети пользователя при записи адресов" :options="coverOptions" class="access-url" @update:model-value="changeScope" />
       <UiHint text="Какие подсети пользователя считаются «уже маршрутизируется»: выученный адрес под такой подсетью отдельным /32 не пишется." />
     </div>
+    <label class="toggle"><input :checked="domainFilter" type="checkbox" @change="changeDomainFilter(($event.target as HTMLInputElement).checked)"> фильтровать журнал по доменам групп: демон хранит только пары, которые могут совпасть с правилами (экономит его таблицу; regex-правило выключает фильтр)</label>
     </template>
   </div>
 </template>

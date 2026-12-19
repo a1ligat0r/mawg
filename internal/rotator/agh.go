@@ -17,12 +17,15 @@ package rotator
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/netip"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"mawg/internal/agh"
 	"mawg/internal/cascade"
 	"mawg/internal/magitrickle"
 	"mawg/internal/sniq"
@@ -73,6 +76,16 @@ type aghWorker struct {
 	// антиспам-окно записи: что последний раз ушло в MT и когда
 	lastSynced map[string][]string
 	lastSyncAt time.Time
+	// kick просит опросить сейчас (после отправки фильтра доменов)
+	kick chan struct{}
+	// фильтр доменов демона: уровень контракта (apiKnown - уже спрашивали), последнее
+	// отправленное/активное состояние для статуса и последняя ошибка (для журнала событий)
+	apiLevel       int
+	apiKnown       bool
+	filterMode     string // "list" | "all" | "" (ещё не согласовано)
+	filterPatterns int
+	filterReason   string
+	filterErr      string
 	// seeded - выученное уже заполнено правилами agh из MagiTrickle (один раз за жизнь воркера)
 	seeded bool
 	// topWins - побеждает ли верхняя группа списка (форк MagiTrickle rev25+) или нижняя
@@ -88,6 +101,7 @@ func newAghWorker(st *store.Store, mt *magitrickle.Client, casc *cascade.Manager
 		mt:          mt,
 		casc:        casc,
 		learned:     sniq.NewLearned(),
+		kick:        make(chan struct{}, 1),
 		skippedSeen: map[string]bool{},
 		now:         time.Now,
 		topWins:     func() bool { return magitrickle.OrderPriorityActive != nil && magitrickle.OrderPriorityActive() },
@@ -107,7 +121,17 @@ func (w *aghWorker) loop(ctx context.Context) {
 			return
 		case <-t.C:
 			w.tick(ctx)
+		case <-w.kick:
+			w.tick(ctx)
 		}
+	}
+}
+
+// Kick - опросить сейчас, не дожидаясь тика (не блокирует).
+func (w *aghWorker) Kick() {
+	select {
+	case w.kick <- struct{}{}:
+	default:
 	}
 }
 
@@ -120,6 +144,10 @@ type AghStatus struct {
 	Groups          map[string]int `json:"groups"`
 	Total           int            `json:"total"`
 	ManuallyStopped bool           `json:"manuallyStopped"`
+	// фильтр доменов демона
+	FilterMode     string `json:"filterMode,omitempty"` // list | all
+	FilterPatterns int    `json:"filterPatterns,omitempty"`
+	FilterReason   string `json:"filterReason,omitempty"` // почему «принимать всё»
 }
 
 func (w *aghWorker) status() AghStatus {
@@ -132,6 +160,9 @@ func (w *aghWorker) status() AghStatus {
 		Groups:          w.learned.Counts(),
 		Total:           w.learned.Total(),
 		ManuallyStopped: w.store.AghManualStop(),
+		FilterMode:      w.filterMode,
+		FilterPatterns:  w.filterPatterns,
+		FilterReason:    w.filterReason,
 	}
 	if !w.lastOK.IsZero() {
 		st.LastOK = w.now().Sub(w.lastOK).Truncate(time.Second).String()
@@ -148,6 +179,7 @@ func (w *aghWorker) tick(ctx context.Context) {
 		// адрес коллектора сменился - выученное недействительно
 		w.client = sniq.New(url, "")
 		w.filterCleared = false
+		w.apiKnown, w.filterMode = false, ""
 		w.learned.Reset()
 	}
 	if enabled != w.enabled {
@@ -271,6 +303,7 @@ func (w *aghWorker) allowManualStart() {
 
 type aghTarget struct {
 	id      string
+	rules   []magitrickle.Rule // для фильтра доменов демона
 	matcher *sniq.Matcher
 	cover   []netip.Prefix // подсети, которые пользователь уже держит в этой группе
 }
@@ -378,10 +411,11 @@ func (w *aghWorker) poll(ctx context.Context) {
 		if allCover != nil {
 			cover = append(append([]netip.Prefix(nil), cover...), allCover...)
 		}
-		targets = append(targets, aghTarget{id: g.ID, matcher: m, cover: cover})
+		targets = append(targets, aghTarget{id: g.ID, rules: g.Rules, matcher: m, cover: cover})
 	}
 
 	w.seedFromMagiTrickle(groups, targets)
+	w.syncDomainFilter(ctx, client.BaseURL, targets)
 
 	// самые давние первыми: Observe выталкивает самый давний, потолок группы
 	// оставляет самые свежие, порядок строк дампа не влияет на результат
@@ -592,4 +626,78 @@ func (w *aghWorker) seedFromMagiTrickle(groups []magitrickle.Group, targets []ag
 			}
 		}
 	}
+}
+
+// syncDomainFilter: демон должен хранить только пары, которые могут совпасть с правилами групп
+// (иначе его таблица в 2048 пар делится с рекламой и CDN всей сети). Сравнивается ревизия
+// фильтра у демона с нужной: расхождение (правило добавили или убрали, демон перезапущен без
+// файла, настройку переключили) - отправка. Демон после этого сразу перечитывает окно журнала,
+// чтобы добрать пары нового имени, поэтому mawg опрашивает его заново через пару секунд.
+// Старый демон (api < 3) работает как раньше, без фильтра.
+func (w *aghWorker) syncDomainFilter(ctx context.Context, base string, targets []aghTarget) {
+	w.mu.Lock()
+	known, api := w.apiKnown, w.apiLevel
+	w.mu.Unlock()
+	if !known || api < agh.FilterAPI { // старый демон проверяем каждый тик: его могли обновить
+		ct, err := agh.FetchContract(ctx, base)
+		if err != nil {
+			return // повторим на следующем тике
+		}
+		w.mu.Lock()
+		w.apiKnown, w.apiLevel = true, ct.API
+		w.mu.Unlock()
+		if ct.API < agh.FilterAPI {
+			return
+		}
+	}
+
+	var desired agh.DomainFilter
+	if !w.store.AghDomainFilter() {
+		desired = agh.AcceptAllFilter("выключен в настройках")
+	} else {
+		sets := make([][]magitrickle.Rule, 0, len(targets))
+		for _, t := range targets {
+			sets = append(sets, t.rules)
+		}
+		desired = agh.BuildDomainFilter(sets...)
+	}
+	st, err := agh.FetchStats(ctx, base)
+	if err != nil {
+		return
+	}
+	mode := "list"
+	if desired.AcceptAll {
+		mode = "all"
+	}
+	w.mu.Lock()
+	w.filterMode, w.filterPatterns, w.filterReason = mode, desired.Patterns(), desired.Reason
+	w.mu.Unlock()
+	if st.DomainFilter.Rev == desired.Rev() {
+		return
+	}
+	if err := agh.PushDomainFilter(ctx, base, desired); err != nil {
+		if errors.Is(err, agh.ErrFilterUnsupported) {
+			w.mu.Lock()
+			w.apiLevel = 0 // у этого демона эндпоинта нет
+			w.mu.Unlock()
+			return
+		}
+		w.mu.Lock()
+		first := w.filterErr != err.Error()
+		w.filterErr = err.Error()
+		w.mu.Unlock()
+		if first {
+			w.store.LogEvent("agh", "filter", "фильтр доменов не принят демоном: "+err.Error())
+		}
+		return
+	}
+	w.mu.Lock()
+	w.filterErr = ""
+	w.mu.Unlock()
+	if desired.AcceptAll {
+		w.store.LogEvent("agh", "filter", "демону отправлен режим «принимать всё»: "+desired.Reason)
+	} else {
+		w.store.LogEvent("agh", "filter", fmt.Sprintf("демону отправлен фильтр доменов: %d шаблонов", desired.Patterns()))
+	}
+	time.AfterFunc(3*time.Second, w.Kick) // демон перечитывает окно журнала сразу: забрать результат
 }

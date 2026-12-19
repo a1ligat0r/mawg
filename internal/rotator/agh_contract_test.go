@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"mawg/internal/agh"
+	"mawg/internal/magitrickle"
 )
 
 type contractAGH struct {
@@ -171,9 +172,124 @@ func TestContractRealDaemonWithMawgWorker(t *testing.T) {
 		t.Fatalf("лишние записи в MT на ровном месте: %d", n)
 	}
 	// фильтр у демона действительно пуст
-	if d, _ := agh.FetchStats(ctx, collector); d.Table.Addresses != 3 {
+	// other.net не совпадает ни с одним правилом группы: демон с фильтром его уже не хранит
+	if d, _ := agh.FetchStats(ctx, collector); d.Table.Addresses != 2 {
 		t.Fatalf("таблица демона: %+v", d.Table)
 	}
 }
 
 func atomic32(p *int32) int32 { return atomic.LoadInt32(p) }
+
+// startRealDaemon запускает настоящий agh-for-mawg против мока AdGuard Home и ждёт первого опроса.
+func startRealDaemon(t *testing.T, bin, aghURL string) string {
+	t.Helper()
+	port := freePort(t)
+	cmd := exec.Command(bin, "-u", aghURL, "-s", filepath.Join(t.TempDir(), "state.db"), "-p", fmt.Sprint(port), "-i", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Signal(syscall.SIGTERM)
+		done := make(chan struct{})
+		go func() { cmd.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			cmd.Process.Kill()
+		}
+	})
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		if st, err := agh.FetchStats(context.Background(), base); err == nil && st.PollOK >= 1 {
+			return base
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("демон не сделал первый опрос")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Фильтр доменов с настоящим демоном: шум не попадает в таблицу, новое правило добирает
+// пары нового имени из журнала сразу (демон перечитывает окно), regex возвращает «принимать всё».
+func TestContractDomainFilterWithRealDaemon(t *testing.T) {
+	bin := os.Getenv("AGH_FOR_MAWG_BIN")
+	if bin == "" {
+		t.Skip("AGH_FOR_MAWG_BIN не задан")
+	}
+	now := time.Now()
+	rows := []map[string]any{
+		qrow("a.example.com", "A", "", now.Add(-time.Minute), "93.184.216.34"),
+		qrow("b.other.org", "A", "", now.Add(-2*time.Minute), "151.101.1.1"),
+	}
+	for i := 0; i < 150; i++ { // шум: реклама, CDN, трекеры сети
+		rows = append(rows, qrow(fmt.Sprintf("noise%d.cdn.tracker-net.io", i), "A", "", now.Add(-time.Duration(i+1)*time.Second), fmt.Sprintf("61.%d.%d.7", i/250, i%250)))
+	}
+	ag := &contractAGH{rows: rows}
+	agSrv := httptest.NewServer(ag)
+	defer agSrv.Close()
+	collector := startRealDaemon(t, bin, agSrv.URL)
+	ctx := context.Background()
+
+	_, mtURL, state, _ := aghStands(t)
+	w, _ := newTestAghWorker(t, collector, mtURL)
+	// без фильтра демон хранит всё: 2 + 150 пар
+	if st, _ := agh.FetchStats(ctx, collector); st.DomainFilter.Mode != "all" || st.Table.Addresses != 152 {
+		t.Fatalf("до фильтра: %+v", st)
+	}
+	w.tick(ctx)
+	desired := agh.BuildDomainFilter((*state)[0].Rules)
+	st, err := agh.FetchStats(ctx, collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.DomainFilter.Mode != "list" || st.DomainFilter.Patterns != 1 || st.DomainFilter.Rev != desired.Rev() {
+		t.Fatalf("демон принял фильтр: %+v (ждали rev %s)", st.DomainFilter, desired.Rev())
+	}
+	if st.Table.Addresses != 1 || st.Table.Names != 1 {
+		t.Fatalf("шум вычищен, остался a.example.com: %+v", st.Table)
+	}
+	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "93.184.216.34/32" {
+		t.Fatalf("в группе: %v", got)
+	}
+
+	// новое правило группы: пары other.org никогда не хранились - демон должен добрать их из журнала
+	(*state)[0].Rules = append((*state)[0].Rules, magitrickle.Rule{ID: "n9", Type: "namespace", Rule: "other.org", Enable: true})
+	w.tick(ctx) // отправляет новый фильтр
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		if st, _ := agh.FetchStats(ctx, collector); st != nil && st.Table.Addresses == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			st, _ := agh.FetchStats(ctx, collector)
+			t.Fatalf("демон не добрал пары нового имени из журнала за 6 с: %+v", st)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(ctx)
+	got := aghManagedRules((*state)[0])
+	if len(got) != 2 {
+		t.Fatalf("оба домена в группе: %v", got)
+	}
+
+	// regex: фильтр не выразить - демон снова принимает всё и перечитывает окно
+	(*state)[0].Rules = append((*state)[0].Rules, magitrickle.Rule{ID: "rx", Type: "regex", Rule: `^noise\d+\.`, Enable: true})
+	w.tick(ctx)
+	deadline = time.Now().Add(6 * time.Second)
+	for {
+		if st, _ := agh.FetchStats(ctx, collector); st != nil && st.DomainFilter.Mode == "all" && st.Table.Addresses == 152 {
+			break
+		}
+		if time.Now().After(deadline) {
+			st, _ := agh.FetchStats(ctx, collector)
+			t.Fatalf("после regex демон должен принимать всё: %+v", st)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}

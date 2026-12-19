@@ -372,3 +372,33 @@ func TestProbeAdGuardHomeURL(t *testing.T) {
 		}
 	})
 }
+
+// Фильтр доменов демона: по умолчанию включён, переключается частичным запросом.
+func TestAghSettingsDomainFilterToggle(t *testing.T) {
+	ts, _, st, _, _ := aghWebStand(t)
+	if !st.AghDomainFilter() {
+		t.Fatal("по умолчанию фильтр доменов включён")
+	}
+	if out := statusOf(t, ts); out["domainFilter"] != true {
+		t.Fatalf("статус: %v", out["domainFilter"])
+	}
+	if code := putAgh(t, ts, `{"enabled":true,"aghUrl":"http://192.168.1.2:3000"}`); code != 200 {
+		t.Fatal(code)
+	}
+	if code := putAgh(t, ts, `{"domainFilter":false}`); code != 200 {
+		t.Fatalf("domainFilter: %d", code)
+	}
+	if st.AghDomainFilter() {
+		t.Fatal("фильтр должен быть выключен")
+	}
+	if enabled, _, _ := st.AghSettings(); !enabled || st.AghSourceURL() != "http://192.168.1.2:3000" {
+		t.Fatal("частичный запрос не должен трогать остальные настройки")
+	}
+	if out := statusOf(t, ts); out["domainFilter"] != false {
+		t.Fatalf("статус: %v", out["domainFilter"])
+	}
+	putAgh(t, ts, `{"domainFilter":true}`)
+	if !st.AghDomainFilter() {
+		t.Fatal("включён снова")
+	}
+}

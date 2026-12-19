@@ -120,6 +120,7 @@ func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
 		"installed": agh.Installed(p), "managed": agh.ManagedByMawg(p), "enabled": enabled,
 		"url": collectorURL, "aghUrl": s.store.AghSourceURL(), "authConfigured": auth != "",
 		"authUsername": aghAuthUsername(auth), "arch": aghAssetArch(), "coverScope": s.store.AghCoverScope(),
+		"domainFilter": s.store.AghDomainFilter(),
 	}
 	c := s.aghClient()
 	healthy := agh.Installed(p) && c.Healthz(r.Context())
@@ -159,6 +160,9 @@ func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
 		st := s.engine.AghStatus()
 		out["learned"] = map[string]any{"groups": st.Groups, "total": st.Total}
 		out["manuallyStopped"] = st.ManuallyStopped
+		if st.FilterMode != "" {
+			out["filter"] = map[string]any{"mode": st.FilterMode, "patterns": st.FilterPatterns, "reason": st.FilterReason}
+		}
 		if st.LastError != "" && agh.Installed(p) && enabled {
 			out["lastError"] = st.LastError
 		}
@@ -206,6 +210,7 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		Username     string  `json:"username"`
 		Password     *string `json:"password"`
 		CoverScope   *string `json:"coverScope"`
+		DomainFilter *bool   `json:"domainFilter"`
 	}
 	if e := json.NewDecoder(r.Body).Decode(&req); e != nil {
 		writeErr(w, fmt.Errorf("кривой запрос"))
@@ -220,6 +225,15 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		if e := s.store.SetAghCoverScope(*req.CoverScope); e != nil {
 			writeErr(w, e)
 			return
+		}
+	}
+	if req.DomainFilter != nil {
+		if e := s.store.SetAghDomainFilter(*req.DomainFilter); e != nil {
+			writeErr(w, e)
+			return
+		}
+		if s.engine != nil {
+			s.engine.AghKick() // отправить демону новый фильтр не дожидаясь тика
 		}
 	}
 	oldSource := s.store.AghSourceURL()
@@ -277,7 +291,7 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		s.store.LogEvent("agh", "settings", "сбор DNS-ответов AGH "+msg)
 	}
 	_, _, newAuth := s.store.AghSettings()
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "url": collector, "aghUrl": source, "authConfigured": newAuth != "", "coverScope": s.store.AghCoverScope()})
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "url": collector, "aghUrl": source, "authConfigured": newAuth != "", "coverScope": s.store.AghCoverScope(), "domainFilter": s.store.AghDomainFilter()})
 }
 
 // postAghCheck - явная проверка соединения с AGH. Пустые поля берутся из

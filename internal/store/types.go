@@ -590,6 +590,9 @@ type Settings struct {
 	// отменяют запись отдельного /32: "group" - только группы, где сработал
 	// домен (по умолчанию), "all" - любой включённой группы.
 	AghCoverScope string `json:"aghCoverScope,omitempty"`
+	// AghNoDomainFilter - фильтр доменов у демона выключен (по умолчанию включён: демон
+	// хранит только пары, которые могут совпасть с правилами групп).
+	AghNoDomainFilter bool `json:"aghNoDomainFilter,omitempty"`
 }
 
 // DnsHost - запись своего списка локальных имён (Settings.DnsHosts).

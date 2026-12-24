@@ -42,6 +42,12 @@ const (
 	// (шум в iptables на ровном месте). Изменившееся состояние ждёт следующего
 	// тика за окном; демонтаж окна не ждёт.
 	aghSyncMinInterval = 2 * time.Minute
+	// опрос доменов: проход раз в минуту, не больше aghProbeBatch имён за проход
+	// (нагрузка на AdGuard Home - десятки запросов в минуту при любом размере списка)
+	aghProbeEvery   = time.Minute
+	aghProbeFirst   = 45 * time.Second
+	aghProbeBatch   = 20
+	aghProbeTimeout = 3 * time.Second
 )
 
 type aghWorker struct {
@@ -86,6 +92,12 @@ type aghWorker struct {
 	filterPatterns int
 	filterReason   string
 	filterErr      string
+	// опрос доменов (резолв имён из правил групп), выключен по умолчанию
+	prober      *agh.Prober
+	probeNames  []string // имена из правил групп (обновляет poll)
+	probeServer string
+	probeFailed bool                             // прошлый проход не разрешил ни одного имени из-за сбоя (для событий)
+	newResolver func(server string) agh.Resolver // подменяется в тестах
 	// seeded - выученное уже заполнено правилами agh из MagiTrickle (один раз за жизнь воркера)
 	seeded bool
 	// topWins - побеждает ли верхняя группа списка (форк MagiTrickle rev25+) или нижняя
@@ -102,6 +114,8 @@ func newAghWorker(st *store.Store, mt *magitrickle.Client, casc *cascade.Manager
 		casc:        casc,
 		learned:     sniq.NewLearned(),
 		kick:        make(chan struct{}, 1),
+		prober:      agh.NewProber(),
+		newResolver: func(server string) agh.Resolver { return agh.NewDNSResolver(server, aghProbeTimeout) },
 		skippedSeen: map[string]bool{},
 		now:         time.Now,
 		topWins:     func() bool { return magitrickle.OrderPriorityActive != nil && magitrickle.OrderPriorityActive() },
@@ -113,6 +127,7 @@ func newAghWorker(st *store.Store, mt *magitrickle.Client, casc *cascade.Manager
 }
 
 func (w *aghWorker) loop(ctx context.Context) {
+	go w.probeLoop(ctx)
 	t := time.NewTicker(aghInterval)
 	defer t.Stop()
 	for {
@@ -148,6 +163,9 @@ type AghStatus struct {
 	FilterMode     string `json:"filterMode,omitempty"` // list | all
 	FilterPatterns int    `json:"filterPatterns,omitempty"`
 	FilterReason   string `json:"filterReason,omitempty"` // почему «принимать всё»
+	// опрос доменов (только когда включён)
+	Probe       *agh.ProbeStats `json:"probe,omitempty"`
+	ProbeServer string          `json:"probeServer,omitempty"`
 }
 
 func (w *aghWorker) status() AghStatus {
@@ -166,6 +184,10 @@ func (w *aghWorker) status() AghStatus {
 	}
 	if !w.lastOK.IsZero() {
 		st.LastOK = w.now().Sub(w.lastOK).Truncate(time.Second).String()
+	}
+	if on, _ := w.store.AghProbe(); on {
+		ps := w.prober.Stats()
+		st.Probe, st.ProbeServer = &ps, w.probeServer
 	}
 	return st
 }
@@ -416,10 +438,11 @@ func (w *aghWorker) poll(ctx context.Context) {
 
 	w.seedFromMagiTrickle(groups, targets)
 	w.syncDomainFilter(ctx, client.BaseURL, targets)
+	probed := w.probeEntries(targets)
 
 	// самые давние первыми: Observe выталкивает самый давний, потолок группы
 	// оставляет самые свежие, порядок строк дампа не влияет на результат
-	entries := dump.Entries
+	entries := append(append([]sniq.DumpEntry(nil), dump.Entries...), probed...)
 	sort.SliceStable(entries, func(i, j int) bool {
 		a, b := entries[i], entries[j]
 		if a.LastSeen != b.LastSeen {
@@ -700,4 +723,91 @@ func (w *aghWorker) syncDomainFilter(ctx context.Context, base string, targets [
 		w.store.LogEvent("agh", "filter", fmt.Sprintf("демону отправлен фильтр доменов: %d шаблонов", desired.Patterns()))
 	}
 	time.AfterFunc(3*time.Second, w.Kick) // демон перечитывает окно журнала сразу: забрать результат
+}
+
+// probeEntries запоминает имена для опроса (из правил групп) и отдаёт адреса прошлых проб
+// в виде записей дампа. Выключенный опрос забывает результаты.
+func (w *aghWorker) probeEntries(targets []aghTarget) []sniq.DumpEntry {
+	on, _ := w.store.AghProbe()
+	var names []string
+	if on {
+		sets := make([][]magitrickle.Rule, 0, len(targets))
+		for _, t := range targets {
+			sets = append(sets, t.rules)
+		}
+		names = agh.ProbeNames(sets...)
+	}
+	w.mu.Lock()
+	w.probeNames = names
+	w.mu.Unlock()
+	w.prober.SetNames(names)
+	if !on {
+		return nil
+	}
+	var out []sniq.DumpEntry
+	for _, e := range w.prober.Entries() {
+		out = append(out, sniq.DumpEntry{Name: e.Name, CIDR: e.CIDR, LastSeen: e.LastSeen})
+	}
+	return out
+}
+
+func (w *aghWorker) probeLoop(ctx context.Context) {
+	wait := aghProbeFirst
+	for {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		w.probeStep(ctx)
+		wait = aghProbeEvery
+	}
+}
+
+// probeStep - один проход опроса доменов. Сервер - настроенный или хост AdGuard Home,
+// порт 53. Имена берутся из последнего опроса журнала (poll).
+func (w *aghWorker) probeStep(ctx context.Context) {
+	on, server := w.store.AghProbe()
+	w.mu.Lock()
+	enabled := w.enabled
+	names := w.probeNames
+	w.mu.Unlock()
+	if !on || !enabled || len(names) == 0 {
+		return
+	}
+	if server == "" {
+		server = agh.DefaultDNSServer(w.store.AghSourceURL())
+	}
+	if server == "" {
+		return
+	}
+	w.mu.Lock()
+	changed := server != w.probeServer
+	w.probeServer = server
+	w.mu.Unlock()
+	if changed {
+		w.prober.SetResolver(w.newResolver(server))
+	}
+	pctx, cancel := context.WithTimeout(ctx, aghProbeEvery)
+	defer cancel()
+	n := w.prober.Step(pctx, aghProbeBatch)
+	if n == 0 {
+		return
+	}
+	// в журнал - только смена состояния «DNS не отвечает» <-> «отвечает»
+	st := w.prober.Stats()
+	allFailed := st.Failed > 0 && st.Resolved == 0
+	w.mu.Lock()
+	was := w.probeFailed
+	w.probeFailed = allFailed
+	w.mu.Unlock()
+	switch {
+	case allFailed && !was:
+		w.store.LogEvent("agh", "probe", "опрос доменов: DNS-сервер "+server+" не отвечает ("+st.LastError+")")
+	case !allFailed && was:
+		w.store.LogEvent("agh", "probe", "опрос доменов снова работает")
+	}
+	w.Kick() // забрать новые адреса, не дожидаясь тика
 }

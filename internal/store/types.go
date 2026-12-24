@@ -593,6 +593,11 @@ type Settings struct {
 	// AghNoDomainFilter - фильтр доменов у демона выключен (по умолчанию включён: демон
 	// хранит только пары, которые могут совпасть с правилами групп).
 	AghNoDomainFilter bool `json:"aghNoDomainFilter,omitempty"`
+	// AghProbe - опрашивать домены из правил групп (резолв через DNS AdGuard Home) и
+	// добавлять найденные адреса к выученному; AghProbeDNS - сервер host:port (пусто - адрес
+	// AdGuard Home, порт 53). По умолчанию выключено.
+	AghProbe    bool   `json:"aghProbe,omitempty"`
+	AghProbeDNS string `json:"aghProbeDns,omitempty"`
 }
 
 // DnsHost - запись своего списка локальных имён (Settings.DnsHosts).

@@ -46,3 +46,27 @@ func ValidateAuth(auth string) error {
 	}
 	return nil
 }
+
+// ValidateDNSServer проверяет адрес DNS-сервера для опроса доменов: пусто (авто) или
+// host[:port] (порт по умолчанию 53; IPv6 в квадратных скобках). Возвращает host:port.
+func ValidateDNSServer(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(s, " \t/\\?#@") {
+		return "", fmt.Errorf("DNS-сервер задаётся как адрес[:порт], например 192.168.1.2 или 192.168.1.2:53")
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		host, port = strings.Trim(s, "[]"), "53"
+	}
+	if host == "" || len(host) > 253 {
+		return "", fmt.Errorf("пустой адрес DNS-сервера")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("некорректный порт DNS-сервера %q", port)
+	}
+	return net.JoinHostPort(host, port), nil
+}

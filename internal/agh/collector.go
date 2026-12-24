@@ -3,8 +3,10 @@ package agh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -105,3 +107,5 @@ func PollErrorRU(msg string) string {
 	}
 	return msg
 }
+
+func errorsAsDNS(err error, target **net.DNSError) bool { return errors.As(err, target) }

@@ -122,6 +122,13 @@ func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
 		"authUsername": aghAuthUsername(auth), "arch": aghAssetArch(), "coverScope": s.store.AghCoverScope(),
 		"domainFilter": s.store.AghDomainFilter(),
 	}
+	probeOn, probeDNS := s.store.AghProbe()
+	out["probe"], out["probeDns"] = probeOn, probeDNS
+	if probeDNS != "" {
+		out["probeServer"] = probeDNS
+	} else if d := agh.DefaultDNSServer(s.store.AghSourceURL()); d != "" {
+		out["probeServer"] = d
+	}
 	c := s.aghClient()
 	healthy := agh.Installed(p) && c.Healthz(r.Context())
 	out["healthy"] = healthy
@@ -160,6 +167,9 @@ func (s *Server) getAghStatus(w http.ResponseWriter, r *http.Request) {
 		st := s.engine.AghStatus()
 		out["learned"] = map[string]any{"groups": st.Groups, "total": st.Total}
 		out["manuallyStopped"] = st.ManuallyStopped
+		if st.Probe != nil {
+			out["probeStats"] = st.Probe
+		}
 		if st.FilterMode != "" {
 			out["filter"] = map[string]any{"mode": st.FilterMode, "patterns": st.FilterPatterns, "reason": st.FilterReason}
 		}
@@ -211,6 +221,8 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		Password     *string `json:"password"`
 		CoverScope   *string `json:"coverScope"`
 		DomainFilter *bool   `json:"domainFilter"`
+		Probe        *bool   `json:"probe"`
+		ProbeDNS     *string `json:"probeDns"`
 	}
 	if e := json.NewDecoder(r.Body).Decode(&req); e != nil {
 		writeErr(w, fmt.Errorf("кривой запрос"))
@@ -225,6 +237,22 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		if e := s.store.SetAghCoverScope(*req.CoverScope); e != nil {
 			writeErr(w, e)
 			return
+		}
+	}
+	if req.Probe != nil || req.ProbeDNS != nil {
+		on, dns := s.store.AghProbe()
+		if req.Probe != nil {
+			on = *req.Probe
+		}
+		if req.ProbeDNS != nil {
+			dns = *req.ProbeDNS
+		}
+		if e := s.store.SetAghProbe(on, dns); e != nil {
+			writeErr(w, e)
+			return
+		}
+		if s.engine != nil {
+			s.engine.AghKick()
 		}
 	}
 	if req.DomainFilter != nil {
@@ -291,7 +319,8 @@ func (s *Server) putAghSettings(w http.ResponseWriter, r *http.Request) {
 		s.store.LogEvent("agh", "settings", "сбор DNS-ответов AGH "+msg)
 	}
 	_, _, newAuth := s.store.AghSettings()
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "url": collector, "aghUrl": source, "authConfigured": newAuth != "", "coverScope": s.store.AghCoverScope(), "domainFilter": s.store.AghDomainFilter()})
+	probeOn, probeDNS := s.store.AghProbe()
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "url": collector, "aghUrl": source, "authConfigured": newAuth != "", "coverScope": s.store.AghCoverScope(), "domainFilter": s.store.AghDomainFilter(), "probe": probeOn, "probeDns": probeDNS})
 }
 
 // postAghCheck - явная проверка соединения с AGH. Пустые поля берутся из

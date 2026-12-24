@@ -17,6 +17,8 @@ type Status = {
   url: string; aghUrl: string; authConfigured?: boolean; authUsername?: string; arch?: string
   coverScope?: 'group' | 'all'; aghConnectionError?: string
   domainFilter?: boolean; filter?: { mode?: 'list' | 'all'; patterns?: number; reason?: string }
+  probe?: boolean; probeDns?: string; probeServer?: string
+  probeStats?: { names?: number; resolved?: number; addresses?: number; failed?: number; pending?: number; lastError?: string }
   outdated?: boolean; stats?: Stats
   learned?: { total?: number; groups?: Record<string, number> }; lastError?: string; lastOk?: string
 }
@@ -38,6 +40,8 @@ const saving = ref(false)
 const checking = ref(false)
 const coverScope = ref<'group' | 'all'>('group')
 const domainFilter = ref(true)
+const probe = ref(false)
+const probeDns = ref('')
 const coverOptions: UiSelectOption[] = [
   { value: 'group', label: 'Только группа домена', hint: 'Адрес не пишется, если его уже накрывает подсеть пользователя в группе, где сработал домен. Подсети других групп ничего не решают. Каждая группа домена получает свой экземпляр адреса, дубли между группами возможны.' },
   { value: 'all', label: 'Все группы', hint: 'Адрес пишется один раз: в самую приоритетную группу из тех, где сработал домен. Не пишется, если его уже накрывает подсеть пользователя или правило sniq любой включённой группы.' },
@@ -67,6 +71,8 @@ async function refresh(fill = false): Promise<void> {
       enabled.value = status.value.enabled
       coverScope.value = status.value.coverScope === 'all' ? 'all' : 'group'
       domainFilter.value = status.value.domainFilter !== false
+      probe.value = !!status.value.probe
+      probeDns.value = status.value.probeDns || ''
     }
   } catch (e) { push(e instanceof Error ? e.message : 'Не удалось прочитать статус AGH', true) }
   finally { refreshBusy.value = false }
@@ -129,6 +135,28 @@ const filterLine = computed(() => {
   if (!f?.mode) return ''
   if (f.mode === 'list') return `Фильтр доменов: ${f.patterns || 0} шаблонов, отброшено ответов: ${status.value?.stats?.skipped_filtered || 0}`
   return `Фильтр доменов: демон принимает всё${f.reason ? ' (' + f.reason + ')' : ''}`
+})
+// Опрос доменов: mawg сам резолвит имена из правил групп. Меняется отдельно от остальных полей.
+async function saveProbe(patch: { probe?: boolean; probeDns?: string }, done: string): Promise<boolean> {
+  try {
+    await api('POST', '/agh/settings', patch)
+    push(done)
+    return true
+  } catch (e) {
+    push(e instanceof Error ? e.message : 'Не удалось сохранить настройку', true)
+    return false
+  }
+}
+async function changeProbe(v: boolean): Promise<void> {
+  const prev = probe.value
+  probe.value = v
+  if (!await saveProbe({ probe: v }, v ? 'Опрос доменов включён' : 'Опрос доменов выключен')) probe.value = prev
+}
+const probeLine = computed(() => {
+  if (!status.value?.probe) return ''
+  const p = status.value.probeStats
+  if (!p) return `Опрос доменов включён (DNS ${status.value.probeServer || 'не задан'}), первый проход в ближайшую минуту`
+  return `Опрос доменов (DNS ${status.value.probeServer || '—'}): имён ${p.names || 0}, с адресами ${p.resolved || 0}, адресов ${p.addresses || 0}, в очереди ${p.pending || 0}` + (p.failed ? `, сбоев ${p.failed}` : '')
 })
 async function runCheck(): Promise<void> {
   if (checking.value) return
@@ -230,6 +258,8 @@ async function upload(e: Event): Promise<void> {
       Опрос журнала: {{ status.stats.poll_ok || 0 }}/{{ status.stats.poll_attempts }} успешно · записей: {{ status.stats.poll_entries || 0 }} · A-запросов: {{ status.stats.a_questions || 0 }} · A-ответов: {{ status.stats.a_answers || 0 }} · принятых пар: {{ status.stats.accepted_observations || 0 }}<span v-if="status.stats.skipped_blocked !== undefined"> · пропущено (блокировки AGH, служебные и LAN-адреса, устаревшие): {{ skipped }}</span>
     </p>
     <p v-if="installed && filterLine" class="pollhint">{{ filterLine }}</p>
+    <p v-if="installed && probeLine" class="pollhint">{{ probeLine }}</p>
+    <div v-if="installed && status?.probe && status?.probeStats?.failed && status?.probeStats?.lastError" class="coreerr">{{ status.probeStats.lastError }}</div>
     <div v-if="installed && status?.aghConnectionError" class="coreerr">{{ status.aghConnectionError }}</div>
     <div v-if="status?.enabled && installed && status?.lastError" class="coreerr">{{ status.lastError }}</div>
     <div v-if="check?.error" class="coreerr">{{ check.error }}</div>
@@ -265,6 +295,12 @@ async function upload(e: Event): Promise<void> {
       <UiHint text="Какие подсети пользователя считаются «уже маршрутизируется»: выученный адрес под такой подсетью отдельным /32 не пишется." />
     </div>
     <label class="toggle"><input :checked="domainFilter" type="checkbox" @change="changeDomainFilter(($event.target as HTMLInputElement).checked)"> фильтровать журнал по доменам групп: демон хранит только пары, которые могут совпасть с правилами (экономит его таблицу; regex-правило выключает фильтр)</label>
+    <label class="toggle"><input :checked="probe" type="checkbox" @change="changeProbe(($event.target as HTMLInputElement).checked)"> опрашивать домены из списка групп: MAWG сам резолвит их через DNS AdGuard Home и добавляет адреса, даже если клиенты их ещё не запрашивали</label>
+    <div v-if="probe" class="access">
+      <UiInput v-model="probeDns" label="DNS-сервер для опроса" mono :placeholder="'авто: ' + (status?.probeServer || 'адрес AdGuard Home:53')" class="access-url" />
+      <UiHint text="Пусто - адрес AdGuard Home, порт 53. Резолвятся только домены (domain) и корни namespace: поддомены, wildcard и regex перечислить нельзя. Ответ для роутера может отличаться от ответа клиентам." />
+      <UiButton @click="saveProbe({ probeDns: probeDns }, 'DNS-сервер опроса сохранён')">Сохранить DNS</UiButton>
+    </div>
     </template>
   </div>
 </template>

@@ -126,3 +126,25 @@ func (s *Store) SetAghDomainFilter(on bool) error {
 	s.root.Settings.AghNoDomainFilter = !on
 	return s.saveLocked(filepath.Join(s.base, "config.json"), s.root)
 }
+
+// AghProbe - включён ли опрос доменов и заданный пользователем DNS-сервер (пусто - авто).
+func (s *Store) AghProbe() (bool, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.root.Settings.AghProbe, s.root.Settings.AghProbeDNS
+}
+
+// SetAghProbe сохраняет опрос доменов; dns проверяется и приводится к host:port.
+func (s *Store) SetAghProbe(enabled bool, dns string) error {
+	norm, err := aghcfg.ValidateDNSServer(dns)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root.Settings.AghProbe == enabled && s.root.Settings.AghProbeDNS == norm {
+		return nil
+	}
+	s.root.Settings.AghProbe, s.root.Settings.AghProbeDNS = enabled, norm
+	return s.saveLocked(filepath.Join(s.base, "config.json"), s.root)
+}

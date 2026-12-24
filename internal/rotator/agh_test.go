@@ -3,11 +3,13 @@ package rotator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"mawg/internal/agh"
 	"mawg/internal/cascade"
 	"mawg/internal/magitrickle"
 	"mawg/internal/store"
@@ -1163,5 +1166,179 @@ func TestAghWorkerDomainFilterRejectionIsNotFatal(t *testing.T) {
 	w.tick(ctx)
 	if puts := c.domainPuts(); len(puts) != 4 {
 		t.Fatalf("после починки фильтр принят: %d", len(puts))
+	}
+}
+
+// ---- опрос доменов (резолв имён из правил групп) ----
+
+type stubResolver struct {
+	mu      sync.Mutex
+	ips     map[string][]netip.Addr
+	fail    bool
+	asked   []string
+	servers []string // на какие серверы создавался резолвер
+}
+
+func (r *stubResolver) LookupA(_ context.Context, n string) ([]netip.Addr, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.asked = append(r.asked, n)
+	if r.fail {
+		return nil, errors.New("таймаут")
+	}
+	return r.ips[n], nil
+}
+
+func (r *stubResolver) askedCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.asked)
+}
+
+func probeStub(w *aghWorker, ips map[string]string) *stubResolver {
+	r := &stubResolver{ips: map[string][]netip.Addr{}}
+	for n, ip := range ips {
+		r.ips[n] = []netip.Addr{netip.MustParseAddr(ip)}
+	}
+	w.newResolver = func(server string) agh.Resolver {
+		r.mu.Lock()
+		r.servers = append(r.servers, server)
+		r.mu.Unlock()
+		return r
+	}
+	return r
+}
+
+// Правило группы резолвится и попадает в группу, хотя в журнале этого имени нет; по
+// умолчанию опрос выключен.
+func TestAghWorkerProbeAddsAddressesMissingFromLog(t *testing.T) {
+	_, url := newCollector(t) // дамп пуст
+	_, mtURL, state, _ := aghStands(t)
+	w, st := newTestAghWorker(t, url, mtURL)
+	r := probeStub(w, map[string]string{"example.com": "93.184.216.34"})
+	ctx := context.Background()
+
+	w.tick(ctx)
+	w.probeStep(ctx)
+	w.tick(ctx)
+	if r.askedCount() != 0 || len(aghManagedRules((*state)[0])) != 0 {
+		t.Fatalf("выключенный опрос не спрашивает DNS: %d", r.askedCount())
+	}
+
+	if err := st.SetAghProbe(true, ""); err != nil {
+		t.Fatal(err)
+	}
+	w.tick(ctx) // имена из правил
+	w.probeStep(ctx)
+	if r.askedCount() != 1 || r.asked[0] != "example.com" {
+		t.Fatalf("спрошен корень namespace: %v", r.asked)
+	}
+	// сервер по умолчанию - хост AdGuard Home
+	if len(r.servers) != 1 || r.servers[0] != "agh.test:53" {
+		t.Fatalf("сервер: %v", r.servers)
+	}
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(ctx)
+	if got := aghManagedRules((*state)[0]); len(got) != 1 || got[0] != "93.184.216.34/32" {
+		t.Fatalf("адрес из пробы в группе: %v", got)
+	}
+	s := w.status()
+	if s.Probe == nil || s.Probe.Names != 1 || s.Probe.Resolved != 1 || s.ProbeServer != "agh.test:53" {
+		t.Fatalf("статус: %+v %q", s.Probe, s.ProbeServer)
+	}
+	// свой сервер - из настроек
+	if err := st.SetAghProbe(true, "10.0.0.53:5353"); err != nil {
+		t.Fatal(err)
+	}
+	w.probeStep(ctx) // имя пробовано только что: сеть не дёргаем, но сервер сменился
+	if len(r.servers) != 2 || r.servers[1] != "10.0.0.53:5353" {
+		t.Fatalf("сервер из настроек: %v", r.servers)
+	}
+}
+
+// Адреса из проб уступают настоящим наблюдениям: в полной группе они не вытесняют
+// то, что пришло из журнала.
+func TestAghWorkerProbeDoesNotDisplaceRealAddresses(t *testing.T) {
+	c, url := newCollector(t)
+	now := time.Now().Unix()
+	var list []map[string]any
+	for i := 0; i < 256; i++ {
+		list = append(list, entry(fmt.Sprintf("v%d.example.com", i), fmt.Sprintf("20.%d.%d.1", i/250, i%250), now-int64(i)))
+	}
+	c.set(list...)
+	_, mtURL, state, _ := aghStands(t)
+	w, st := newTestAghWorker(t, url, mtURL)
+	probeStub(w, map[string]string{"example.com": "93.184.216.34"})
+	st.SetAghProbe(true, "")
+	ctx := context.Background()
+	w.tick(ctx)
+	w.probeStep(ctx)
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(ctx)
+	got := aghManagedRules((*state)[0])
+	if len(got) != 256 || hasRule((*state)[0], "93.184.216.34/32") {
+		t.Fatalf("проба не должна вытеснять настоящие адреса: %d, проба внутри=%v", len(got), hasRule((*state)[0], "93.184.216.34/32"))
+	}
+}
+
+// Режим «все группы»: имя, совпавшее в двух группах, пишется в одну.
+func TestAghWorkerProbeRespectsCoverScopeAll(t *testing.T) {
+	w, col, state, _ := dupStand(t, "all", true)
+	col.set()
+	probeStub(w, map[string]string{"example.com": "93.184.216.34", "other.org": "93.184.216.34"})
+	w.store.SetAghProbe(true, "")
+	ctx := context.Background()
+	w.tick(ctx)
+	w.probeStep(ctx)
+	base := time.Now()
+	w.mu.Lock()
+	w.now = func() time.Time { return base.Add(aghSyncMinInterval + time.Second) }
+	w.mu.Unlock()
+	w.tick(ctx)
+	if !hasRule((*state)[0], "93.184.216.34/32") || hasRule((*state)[1], "93.184.216.34/32") {
+		t.Fatalf("в одной группе: %v / %v", aghManagedRules((*state)[0]), aghManagedRules((*state)[1]))
+	}
+}
+
+// DNS-сервер не отвечает: одно событие, а не по событию на проход; восстановление - ещё одно.
+func TestAghWorkerProbeDNSOutageIsReportedOnce(t *testing.T) {
+	_, url := newCollector(t)
+	_, mtURL, _, _ := aghStands(t)
+	w, st := newTestAghWorker(t, url, mtURL)
+	r := probeStub(w, map[string]string{"example.com": "93.184.216.34"})
+	r.fail = true
+	st.SetAghProbe(true, "")
+	ctx := context.Background()
+	w.tick(ctx)
+	w.probeStep(ctx)
+	w.probeStep(ctx)
+	if n := eventsOf(st, "probe"); n != 1 {
+		t.Fatalf("событие о сбое DNS: %d", n)
+	}
+	if s := w.status(); s.Probe == nil || s.Probe.Failed != 1 || s.Probe.LastError == "" {
+		t.Fatalf("статус: %+v", s.Probe)
+	}
+}
+
+// Выключенная интеграция не опрашивает DNS.
+func TestAghWorkerProbeStopsWithIntegration(t *testing.T) {
+	_, url := newCollector(t)
+	_, mtURL, _, _ := aghStands(t)
+	w, st := newTestAghWorker(t, url, mtURL)
+	r := probeStub(w, map[string]string{"example.com": "93.184.216.34"})
+	st.SetAghProbe(true, "")
+	ctx := context.Background()
+	w.tick(ctx)
+	st.SetAghSettings(false, url, "http://agh.test", "")
+	w.tick(ctx)
+	w.probeStep(ctx)
+	if r.askedCount() != 0 {
+		t.Fatalf("выключено - не спрашиваем: %d", r.askedCount())
 	}
 }

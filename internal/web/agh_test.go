@@ -402,3 +402,46 @@ func TestAghSettingsDomainFilterToggle(t *testing.T) {
 		t.Fatal("включён снова")
 	}
 }
+
+// Опрос доменов: по умолчанию выключен, сервер проверяется, меняется частичным запросом и
+// не трогает остальное.
+func TestAghSettingsDomainProbe(t *testing.T) {
+	ts, _, st, _, log := aghWebStand(t)
+	if on, dns := st.AghProbe(); on || dns != "" {
+		t.Fatalf("по умолчанию выключено: %v %q", on, dns)
+	}
+	if code := putAgh(t, ts, `{"enabled":true,"aghUrl":"http://192.168.1.2:3000"}`); code != 200 {
+		t.Fatal(code)
+	}
+	out := statusOf(t, ts)
+	if out["probe"] != false || out["probeServer"] != "192.168.1.2:53" {
+		t.Fatalf("статус: %v %v", out["probe"], out["probeServer"])
+	}
+	if code := putAgh(t, ts, `{"probe":true}`); code != 200 {
+		t.Fatal(code)
+	}
+	if code := putAgh(t, ts, `{"probeDns":"10.0.0.1"}`); code != 200 {
+		t.Fatal(code)
+	}
+	if on, dns := st.AghProbe(); !on || dns != "10.0.0.1:53" {
+		t.Fatalf("сохранено: %v %q", on, dns)
+	}
+	if enabled, _, _ := st.AghSettings(); !enabled || st.AghSourceURL() != "http://192.168.1.2:3000" {
+		t.Fatal("частичный запрос не должен трогать остальное")
+	}
+	if code := putAgh(t, ts, `{"probeDns":"http://bad:53"}`); code == 200 {
+		t.Fatal("некорректный сервер принят")
+	}
+	if _, dns := st.AghProbe(); dns != "10.0.0.1:53" {
+		t.Fatalf("отвергнутое не сохраняется: %q", dns)
+	}
+	if code := putAgh(t, ts, `{"probeDns":""}`); code != 200 {
+		t.Fatal(code)
+	}
+	if out := statusOf(t, ts); out["probeDns"] != "" || out["probeServer"] != "192.168.1.2:53" {
+		t.Fatalf("авто-сервер: %v %v", out["probeDns"], out["probeServer"])
+	}
+	if actions(log) != "" {
+		t.Fatalf("настройки опроса не трогают службу коллектора: %q", actions(log))
+	}
+}

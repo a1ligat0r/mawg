@@ -190,4 +190,36 @@ describe('SystemAgh (модульная схема)', () => {
     await flushPromises()
     expect(w.text()).toContain('Фильтр доменов: демон принимает всё (regex-правило (^cdn))')
   })
+
+  it('опрос доменов: по умолчанию выключен, поле DNS появляется после включения, отправляются только его поля', async () => {
+    const calls = stubApi({ ...base, installed: true, healthy: true, enabled: true, aghUrl: 'http://192.168.1.2:3000', probe: false, probeServer: '192.168.1.2:53' })
+    const w = mount(SystemAgh, { props })
+    await flushPromises()
+    expect(w.text()).not.toContain('DNS-сервер для опроса')
+    const box = w.findAll('input[type="checkbox"]').find(b => (b.element.parentElement?.textContent || '').includes('опрашивать домены'))!
+    expect((box.element as HTMLInputElement).checked).toBe(false)
+    await box.setValue(true)
+    await flushPromises()
+    const post = calls.find(c => c.method === 'POST' && c.url.endsWith('/agh/settings'))
+    expect(post?.body).toEqual({ probe: true })
+    expect(w.text()).toContain('DNS-сервер для опроса')
+    const dns = w.findAll('input').find(i => (i.attributes('placeholder') || '').startsWith('авто:'))!
+    expect(dns.attributes('placeholder')).toBe('авто: 192.168.1.2:53')
+    await dns.setValue('10.0.0.1:5353')
+    await w.findAll('button').find(b => b.text() === 'Сохранить DNS')!.trigger('click')
+    await flushPromises()
+    const posts = calls.filter(c => c.method === 'POST' && c.url.endsWith('/agh/settings'))
+    expect(posts.at(-1)?.body).toEqual({ probeDns: '10.0.0.1:5353' })
+  })
+
+  it('опрос доменов: строка о ходе и ошибка DNS', async () => {
+    stubApi({
+      ...base, installed: true, healthy: true, enabled: true, aghUrl: 'http://192.168.1.2:3000', probe: true, probeServer: '192.168.1.2:53',
+      probeStats: { names: 40, resolved: 30, addresses: 55, pending: 5, failed: 2, lastError: 'a.example.com: таймаут' },
+    })
+    const w = mount(SystemAgh, { props })
+    await flushPromises()
+    expect(w.text()).toContain('имён 40, с адресами 30, адресов 55, в очереди 5, сбоев 2')
+    expect(w.text()).toContain('a.example.com: таймаут')
+  })
 })

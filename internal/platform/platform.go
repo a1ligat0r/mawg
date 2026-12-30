@@ -1,11 +1,104 @@
 package platform
 
 import (
+	"net"
+	"net/netip"
+	"strings"
 	"time"
 
 	"mawg/internal/store"
 	"mawg/internal/wgconf"
 )
+
+// PingArgs keeps interface probes on the requested address family.
+func PingArgs(device, target string) []string {
+	args := []string{"-I", device, "-c", "1", "-W", "2", target}
+	if ip := net.ParseIP(target); ip != nil && ip.To4() == nil {
+		args = append([]string{"-6"}, args...)
+	}
+	return args
+}
+
+// DefaultProbeV6Target - авто-цель проверки IPv6 (слово владельца
+// 16.12.2026): anycast-DNS Cloudflare отвечает ICMP по v6 из любой
+// сети. Используется авто-пробой ротатора и пином route6 на openwrt.
+const DefaultProbeV6Target = "2606:4700:4700::1111"
+
+// ProbeV6PinTarget - цель пина v6-пробы в kernel (пин ставят бэкенды
+// после поднятия интерфейса): заданный literal IPv6 или авто-цель для
+// конфигов с v6-адресом; "" - пин не нужен (http-цель с динамическим
+// AAAA или туннель без v6 - осознанное ограничение).
+func ProbeV6PinTarget(pool store.Pool, cfg wgconf.Config) string {
+	hasV6 := false
+	for _, a := range cfg.Addresses {
+		if strings.Contains(a, ":") {
+			hasV6 = true
+			break
+		}
+	}
+	if !hasV6 {
+		return ""
+	}
+	if p := pool.Settings.ProbeV6; p != nil {
+		ip := net.ParseIP(p.Target)
+		if ip == nil || ip.To4() != nil {
+			return ""
+		}
+		return p.Target
+	}
+	return DefaultProbeV6Target
+}
+
+func ParseIPv6Routes(output string) map[string][]netip.Prefix {
+	routes := map[string][]netip.Prefix{}
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "unreachable", "prohibit", "blackhole", "throw", "local", "broadcast", "multicast":
+			continue
+		}
+		raw := fields[0]
+		if raw == "default" {
+			raw = "::/0"
+		}
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil || !prefix.Addr().Is6() {
+			continue
+		}
+		for i := 1; i+1 < len(fields); i++ {
+			if fields[i] == "dev" {
+				routes[fields[i+1]] = append(routes[fields[i+1]], prefix.Masked())
+				break
+			}
+		}
+	}
+	return routes
+}
+
+func HasIPv6Route(routes map[string][]netip.Prefix, device string) bool {
+	for _, prefix := range routes[device] {
+		if prefix.Bits() == 0 || prefix.Addr().IsGlobalUnicast() {
+			return true
+		}
+	}
+	return false
+}
+
+func HasIPv6RouteTo(routes map[string][]netip.Prefix, device, target string) bool {
+	addr, err := netip.ParseAddr(target)
+	if err != nil || !addr.Is6() {
+		return false
+	}
+	for _, prefix := range routes[device] {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
 
 type TunnelStatus struct {
 	LinkUp       bool
@@ -52,6 +145,10 @@ type Backend interface {
 // хотя Кинетик отдаёт их в RCI/ndmc).
 type Endpointer interface {
 	IfaceEndpoints(device string) ([]string, error)
+}
+
+type IPv6RouteReader interface {
+	IPv6Routes() (map[string][]netip.Prefix, error)
 }
 
 // LocalSubnet - IPv4-подсеть интерфейса самого роутера: домашняя LAN,

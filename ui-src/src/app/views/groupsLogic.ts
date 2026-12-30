@@ -75,6 +75,36 @@ export function degradedText(g: GroupView): string {
   return DEGRADED_TXT[g.degraded.split(':')[0]] || 'состояние: ' + g.degraded;
 }
 
+// чип чекера Telegram на карточке группы с адресами DC: туннель генерически
+// жив, а MTProto к DC рвётся - обычные пробы этого не видят (18.12.2026).
+// Чип есть у любой группы под чекером: текст - вердикт, подсказка - причина
+// и кандидаты (среди чего чекер выбирает туннель)
+export function tgChip(g: GroupView): { text: string; ok: boolean; tip: string } | null {
+  // выключен пользователем: адреса DC в правилах есть, чекер группу не ведёт
+  if (g.policy?.tgCheck === 'off') {
+    if (!g.tgOffered) return null;
+    return {
+      text: 'Telegram: чекер выключен',
+      ok: false,
+      tip: 'В правилах группы есть адреса дата-центров Telegram, но чекер для неё выключен: туннель выбирают набор или политика группы. Включить - в окне изменения группы.',
+    };
+  }
+  const t = g.tg;
+  if (!t) return null;
+  const ok = t.alive;
+  const members = t.members || [];
+  const noChain = members.length === 0;
+  const text = `Telegram: DC ${ok ? 'отвечают' : 'не отвечают'} через ${t.device}${noChain ? ' · без запасного' : ''}`;
+  const lines = ['Чекер Telegram: адреса DC проверяются прикладным запросом через туннель, обычные пробы этого не видят'];
+  if (t.note) lines.push(t.note);
+  if (noChain) {
+    lines.push('Запасного туннеля нет: добавьте группу в набор или задайте политике группы «если умерло - через интерфейс»');
+  } else {
+    lines.push(`Кандидаты: ${members.map((m) => `${m.member} (${m.device}) - ${m.unknown ? 'не проверялся' : m.ok ? 'отвечает' : 'не отвечает'}`).join(', ')}`);
+  }
+  return { text, ok, tip: lines.join('\n') };
+}
+
 export interface HlSeg {
   text: string
   hit: boolean
@@ -207,6 +237,53 @@ export function srcBadge(g: GroupView): { text: string; tooltip: string } | null
     };
   }
   return null;
+}
+
+// доказанно без рабочего IPv6: перехватываемые адреса умирают.
+// probe_not_configured / not_checked / unknown - данных нет, смерть
+// привязки не заявляем
+export const IPV6_BROKEN = ['not_configured', 'no_route', 'unreachable'];
+
+// признак «привязка деактивирована: IPv4 only» (слово владельца
+// 17.12.2026): ipOverride включён, есть активные v6-цели, а текущий
+// интерфейс группы без рабочего v6
+export function bindingBroken(g: GroupView): boolean {
+  if (!g.ipOverride?.enabled) return false;
+  const hasV6 = (g.ipOverride.rules || []).some((r) => r.on !== false && (r.target || '').includes(':'));
+  return hasV6 && IPV6_BROKEN.includes(g.ipv6Status || '');
+}
+
+export const BINDING_BROKEN_TEXT = 'привязка деактивирована: IPv4 only';
+export const BINDING_BROKEN_HINT = 'перехватываемые адреса не работают: у интерфейса нет IPv6; соединения к ним умирают';
+
+// чип привязки IP на карточке группы (слово владельца 17.12.2026):
+// ТОЛЬКО для включённой привязки - выключенная чипа не даёт вовсе
+// (правила сохранены в окне привязки, включишь - чип вернётся): чип
+// «привязка 11/11» при выключенной читался как рабочая функция, которой
+// нет (кейс владельца 19.12.2026). Пока привязка сломана (интерфейс без
+// v6) чип серый: ok читался бы как рабочая привязка. Приостановленная
+// автопилотом - жёлтая с пометкой «нет IPv6»: вернётся сама. Привязка
+// применяется окном сразу и минует черновик (setGroupOverride),
+// поэтому payload всегда отражает исполняемое состояние
+export function overrideChip(g: GroupView): { text: string; variant: 'ok' | 'muted' | 'warn'; tooltip: string } | null {
+  if (g.bindingSuspended) {
+    return {
+      text: 'привязка приостановлена · нет IPv6',
+      variant: 'warn',
+      tooltip: 'Привязка включена, но приостановлена автопилотом: у текущего интерфейса нет рабочего IPv6, перехват снят - трафик к целям идёт обычным маршрутом туннеля. При появлении v6 включится автоматически',
+    };
+  }
+  const ovr = g.ipOverride;
+  if (!ovr?.enabled) return null;
+  const rules = ovr.rules || [];
+  if (!rules.length) return null;
+  const on = rules.filter((r) => r.on !== false).length;
+  const dead = bindingBroken(g);
+  return {
+    text: `привязка ${rules.length}/${on}`,
+    variant: dead ? 'muted' : 'ok',
+    tooltip: `Привязка IP - подмена адреса назначения: включено, правил ${rules.length}, активно ${on}${dead ? '; ' + BINDING_BROKEN_HINT : ''}. Кнопка-цепочка в строке группы открывает окно правки`,
+  };
 }
 
 // диалог дубликатов (легаси showMTDupsDlg 1752-1784)

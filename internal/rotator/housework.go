@@ -11,10 +11,11 @@ import (
 
 // runHousework - 30-с домашка, разнесённая по чередующимся тикам, чтобы
 // её залпы не складывались в один всплеск CPU: чётные тики - бандлы
-// (monitorMagitrickle внутри) и фоновые пробы внешних интерфейсов,
-// нечётные - сверка OUTPUT-хуков каскадов и политики групп. Каждый шаг
-// выполняется раз в минуту вместо 30с - осознанный размен по слову
-// владельца «пробы по очереди либо с интервалом».
+// и фоновые пробы внешних интерфейсов, нечётные - сверка OUTPUT-хуков
+// каскадов и политики групп. Каждый шаг выполняется раз в минуту вместо
+// 30с - осознанный размен по слову владельца «пробы по очереди либо
+// с интервалом». Монитор MagiTrickle сюда не входит: он в своей горутине
+// (mtmonitor.go), заморозка домашки не должна глушить спасателя.
 func (e *Engine) runHousework() {
 	if houseworkBundles(e.tickN) {
 		e.checkBundles(true)
@@ -46,49 +47,6 @@ func (e *Engine) syncCascadeHooks() {
 	}
 }
 
-// magitrickle падает сам по себе; раз в тик проверяем живость и поднимаем,
-// если работал и умер. Заодно подтягиваем в тень правки из его UI, если
-// список не усечён.
-func (e *Engine) monitorMagitrickle() {
-	if e.mt == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if !e.mt.Available(ctx) {
-		if e.mtEverAlive {
-			e.store.LogEvent("magitrickle", "monitor", "magitrickle не отвечает")
-			e.healMagitrickle("monitor", time.Minute)
-		}
-		return
-	}
-	if !e.mtEverAlive {
-		e.mtEverAlive = true
-		return
-	}
-	if e.now().Sub(e.mtSyncAt) >= time.Minute {
-		e.mtSyncAt = e.now()
-		// усечение рантайма MT при живом API (сорванный массовый PUT):
-		// панели/каскады видят «групп нет», дисковый конфиг цел. Признак
-		// «группы точно были» берем из персистентного: наши каскады в
-		// сторе или непустой shadow - процесс-локального флага мало
-		// (усечение могло случиться до старта mawg). Пустым чтением
-		// shadow не затираем.
-		groups, err := e.mt.GroupsWithRules(ctx)
-		if err != nil {
-			return
-		}
-		if len(groups) == 0 {
-			if len(e.store.Cascades()) > 0 {
-				e.store.LogEvent("magitrickle", "monitor", "рантайм magitrickle усечён (группы пропали при живом API, каскады есть) - перезапускаю демона, конфиг на диске цел")
-				e.healMagitrickle("monitor", time.Minute)
-			}
-			return
-		}
-		e.mt.RefreshShadow(ctx)
-	}
-}
-
 func (e *Engine) suspendGroups(p store.Pool) {
 	if e.mt == nil {
 		e.store.LogEvent(p.Name, "magitrickle", "client unavailable, groups not touched")
@@ -117,6 +75,13 @@ func (e *Engine) suspendGroups(p store.Pool) {
 			pol := e.store.GroupPolicy(g.ID)
 			switch {
 			case pol.OnDead == store.PolicyIface && pol.Iface != "" && pol.Iface != dev:
+				move, last := e.v6Failover(pol.Iface, *g)
+				if !move {
+					continue
+				}
+				if last {
+					e.logLastChance(p.Name, pol.Iface, *g)
+				}
 				degraded[g.ID] = store.DegradedGroup{OrigIface: g.Interface, Mode: store.PolicyIface + ":" + pol.Iface}
 				g.Interface = pol.Iface
 				changed = true
@@ -174,11 +139,25 @@ func (e *Engine) rebindGroups(p store.Pool, targetDevice string) {
 			pol := e.store.GroupPolicy(g.ID)
 			if g.Enable {
 				if pol.OnDead == store.PolicyIface && pol.Iface != "" && pol.Iface != dev {
+					move, last := e.v6Failover(pol.Iface, *g)
+					if !move {
+						continue
+					}
+					if last {
+						e.logLastChance(p.Name, pol.Iface, *g)
+					}
 					degraded[g.ID] = store.DegradedGroup{OrigIface: g.Interface, Mode: store.PolicyIface + ":" + pol.Iface}
 					g.Interface = pol.Iface
 					changed = true
 					continue
 				}
+			}
+			move, last := e.v6Failover(targetDevice, *g)
+			if !move {
+				continue
+			}
+			if last {
+				e.logLastChance(p.Name, targetDevice, *g)
 			}
 			g.Interface = targetDevice
 			rebound = append(rebound, g.ID)
@@ -203,6 +182,72 @@ func (e *Engine) rebindGroups(p store.Pool, targetDevice string) {
 	e.store.LogEvent(p.Name, "magitrickle", "groups rebound to "+targetDevice+": "+fmt.Sprint(rebound))
 }
 
+// degStaleCycles - сколько домашних циклов флаг degraded может указывать
+// на несуществующий исходный интерфейс, прежде чем сбросится.
+const degStaleCycles = 3
+
+// clearStaleDegraded - флаг degraded с исчезнувшим исходным интерфейсом
+// (пул удалён, туннель чужого софта пропал) навсегда блокирует политику
+// группы: restore-ветка ждёт оживления исходника, failover-ветка
+// недостижима (прод-кейс 18.12.2026: telegram с флагом на давно мёртвый
+// awgfree не переключался на запасной вовсе, пока флаг не сняли руками).
+// Исчезновение N циклов подряд - флаг мусор: сброс с событием; живая
+// политика поставит новый флаг при следующем фейловере.
+func (e *Engine) clearStaleDegraded() {
+	degraded := e.store.DegradedGroups()
+	if len(degraded) == 0 {
+		e.degStaleMiss = nil
+		return
+	}
+	known := map[string]bool{}
+	for _, p := range e.store.Pools() {
+		if d := p.DeviceName(); d != "" {
+			known[d] = true
+		}
+	}
+	slots, slotsErr := e.backend.Slots()
+	tunnels, tunnelsErr := e.backend.SysTunnels()
+	if slotsErr != nil && tunnelsErr != nil {
+		// перечисление недоступно - обвинять флаги нельзя
+		return
+	}
+	for _, sl := range slots {
+		known[sl.Device] = true
+	}
+	for _, sl := range tunnels {
+		known[sl.Device] = true
+	}
+	missing := map[string]bool{}
+	for id, d := range degraded {
+		if !known[d.OrigIface] {
+			missing[id] = true
+		}
+	}
+	if len(missing) == 0 {
+		e.degStaleMiss = nil
+		return
+	}
+	var dropped []string
+	for id := range missing {
+		e.degStaleMiss[id]++
+		if e.degStaleMiss[id] >= degStaleCycles {
+			dropped = append(dropped, id)
+		}
+	}
+	if len(dropped) == 0 {
+		return
+	}
+	e.store.MutateDegraded(func(m map[string]store.DegradedGroup) {
+		for _, id := range dropped {
+			delete(m, id)
+			delete(e.degStaleMiss, id)
+		}
+	})
+	for _, id := range dropped {
+		e.store.LogEvent("policy", "degraded", "группа "+id+": флаг degraded указывал на несуществующий интерфейс "+degraded[id].OrigIface+" - сброшен, политика снова работает")
+	}
+}
+
 // restoreReboundGroups - true, когда возвращать больше нечего.
 func (e *Engine) restoreReboundGroups(p store.Pool) bool {
 	st := e.store.State(p.Name)
@@ -220,16 +265,25 @@ func (e *Engine) restoreReboundGroups(p store.Pool) bool {
 	for _, id := range st.ReboundGroups {
 		restore[id] = true
 	}
-	var restored []string
+	var restored, pending []string
 	err := e.applyGroupChanges(p.Name, func(groups []magitrickle.Group) bool {
 		changed := false
 		for i := range groups {
 			g := &groups[i]
-			if restore[g.ID] && g.Interface != dev {
-				g.Interface = dev
-				restored = append(restored, g.ID)
-				changed = true
+			if !restore[g.ID] || g.Interface == dev {
+				continue
 			}
+			move, last := e.v6Restore(dev, g.Interface, *g)
+			if !move {
+				pending = append(pending, g.ID)
+				continue
+			}
+			if last {
+				e.logLastChance(p.Name, dev, *g)
+			}
+			g.Interface = dev
+			restored = append(restored, g.ID)
+			changed = true
 		}
 		return changed
 	})
@@ -237,24 +291,24 @@ func (e *Engine) restoreReboundGroups(p store.Pool) bool {
 		return false
 	}
 	e.store.MutateState(p.Name, func(s *store.PoolState) {
-		s.ReboundGroups = nil
+		s.ReboundGroups = pending
 	})
 	if len(restored) > 0 {
 		e.store.LogEvent(p.Name, "magitrickle", "groups rebound back to "+dev+": "+fmt.Sprint(restored))
 	}
-	return true
+	return len(pending) == 0
 }
 
 // checkGroupPolicies: политики групп на внешних интерфейсах и страховка
 // для групп пулов (ручной down, отложенный при мёртвом WAN откат), плюс
-// периодическая пере-резолюция доменов каскадов.
+
 func (e *Engine) checkGroupPolicies() {
 	if e.mt == nil {
 		return
 	}
+	e.clearStaleDegraded()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-
 	for _, pool := range e.store.Pools() {
 		st := e.store.State(pool.Name)
 		if st.Mode == store.ModeFallback && st.SuspendPending && !e.wanDown() {
@@ -274,6 +328,12 @@ func (e *Engine) checkGroupPolicies() {
 		return
 	}
 	degraded := e.store.DegradedGroups()
+	// автопилот привязки - до политик и до раннего return на тихих
+	// тиках, на КОПИИ среза: приостановка не должна прятать v6-цели от
+	// policy-фейловера (он обязан видеть непригодный интерфейс)
+	auto := make([]magitrickle.Group, len(groups))
+	copy(auto, groups)
+	e.bindingAutopilot(auto)
 	relevant := map[string]bool{}
 	for _, g := range groups {
 		if !e.store.GroupPolicy(g.ID).Default() {
@@ -355,7 +415,7 @@ func (e *Engine) checkGroupPolicies() {
 				}
 				continue
 			}
-			origHealthy, known := health[dg.OrigIface]
+			origHealthy, known := e.groupInterfaceHealth(g, dg.OrigIface, health)
 			if !known || !origHealthy {
 				e.polOks[g.ID] = 0
 			}
@@ -365,10 +425,15 @@ func (e *Engine) checkGroupPolicies() {
 			if dg.Mode == store.PolicyIface && g.Interface == dg.OrigIface {
 				if known && !origHealthy && pol.OnDead == store.PolicyIface &&
 					pol.Iface != "" && pol.Iface != g.Interface && g.Enable {
-					// clearDeg нельзя: pending ниже вернёт флаг (иначе
-					// потерялся бы обратный возврат на исходник)
-					acts[g.ID] = action{iface: pol.Iface}
-					pending[g.ID] = store.DegradedGroup{OrigIface: dg.OrigIface, Mode: store.PolicyIface}
+					if move, last := e.v6Failover(pol.Iface, g); move {
+						if last {
+							e.logLastChance("policy", pol.Iface, g)
+						}
+						// clearDeg нельзя: pending ниже вернёт флаг (иначе
+						// потерялся бы обратный возврат на исходник)
+						acts[g.ID] = action{iface: pol.Iface}
+						pending[g.ID] = store.DegradedGroup{OrigIface: dg.OrigIface, Mode: store.PolicyIface}
+					}
 				} else {
 					acts[g.ID] = action{clearDeg: true}
 				}
@@ -394,7 +459,7 @@ func (e *Engine) checkGroupPolicies() {
 			}
 			continue
 		}
-		healthy, known := health[g.Interface]
+		healthy, known := e.groupInterfaceHealth(g, g.Interface, health)
 		if !known || healthy {
 			e.polFails[g.ID] = 0
 			e.polOks[g.ID] = 0
@@ -417,8 +482,13 @@ func (e *Engine) checkGroupPolicies() {
 			}
 		case store.PolicyIface:
 			if pol.Iface != "" && pol.Iface != g.Interface && g.Enable {
-				acts[g.ID] = action{iface: pol.Iface}
-				pending[g.ID] = store.DegradedGroup{OrigIface: g.Interface, Mode: store.PolicyIface}
+				if move, last := e.v6Failover(pol.Iface, g); move {
+					if last {
+						e.logLastChance("policy", pol.Iface, g)
+					}
+					acts[g.ID] = action{iface: pol.Iface}
+					pending[g.ID] = store.DegradedGroup{OrigIface: g.Interface, Mode: store.PolicyIface}
+				}
 			}
 		}
 	}
@@ -478,6 +548,10 @@ func (e *Engine) checkGroupPolicies() {
 			e.store.LogEvent("policy", "degrade", "группа "+id+" переписана на "+a.iface)
 		}
 	}
+
+	// автопилот привязки - ПОСЛЕ политик, по свежему снапшоту: фейловер
+	// по живым v6-целям обязан отработать раньше приостановки, иначе
+	// приостановка убивает сигнал «цели без v6» и политика не срабатывает
 }
 
 // restoreDegraded возвращает политики-группы на исходный интерфейс,
@@ -497,14 +571,29 @@ func (e *Engine) restoreDegraded(dev string) bool {
 	for _, id := range ids {
 		restore[id] = degraded[id]
 	}
+	restored := map[string]bool{}
+	found := map[string]bool{}
 	err := e.applyGroupChanges("policy", func(groups []magitrickle.Group) bool {
 		changed := false
 		for i := range groups {
 			d, ok := restore[groups[i].ID]
-			if !ok || groups[i].Interface == d.OrigIface {
+			if !ok {
 				continue
 			}
+			found[groups[i].ID] = true
+			if groups[i].Interface == d.OrigIface {
+				restored[groups[i].ID] = true
+				continue
+			}
+			move, last := e.v6Restore(d.OrigIface, groups[i].Interface, groups[i])
+			if !move {
+				continue
+			}
+			if last {
+				e.logLastChance("policy", d.OrigIface, groups[i])
+			}
 			groups[i].Interface = d.OrigIface
+			restored[groups[i].ID] = true
 			changed = true
 		}
 		return changed
@@ -512,13 +601,20 @@ func (e *Engine) restoreDegraded(dev string) bool {
 	if err != nil {
 		return false
 	}
+	for _, id := range ids {
+		if !found[id] {
+			restored[id] = true
+		}
+	}
 	e.store.MutateDegraded(func(m map[string]store.DegradedGroup) {
-		for _, id := range ids {
+		for id := range restored {
 			delete(m, id)
 		}
 	})
-	e.store.LogEvent("policy", "restore", "основной интерфейс ожил, группы вернулись на "+dev)
-	return true
+	if len(restored) > 0 {
+		e.store.LogEvent("policy", "restore", "основной интерфейс ожил, группы вернулись на "+dev)
+	}
+	return len(restored) == len(ids)
 }
 
 // restorePoolGroups - пул ожил: выключенные и перевязанные при фоллбэке
@@ -557,16 +653,25 @@ func (e *Engine) restoreGroups(p store.Pool, s *store.PoolState) bool {
 	for _, id := range s.DisabledGroups {
 		enable[id] = true
 	}
-	var restored []string
+	var restored, pending []string
 	err := e.applyGroupChanges(p.Name, func(groups []magitrickle.Group) bool {
 		changed := false
 		for i := range groups {
 			g := &groups[i]
-			if enable[g.ID] && !g.Enable {
-				g.Enable = true
-				restored = append(restored, g.ID)
-				changed = true
+			if !enable[g.ID] || g.Enable {
+				continue
 			}
+			move, last := e.v6Failover(p.DeviceName(), *g)
+			if !move {
+				pending = append(pending, g.ID)
+				continue
+			}
+			if last {
+				e.logLastChance(p.Name, p.DeviceName(), *g)
+			}
+			g.Enable = true
+			restored = append(restored, g.ID)
+			changed = true
 		}
 		return changed
 	})
@@ -574,10 +679,10 @@ func (e *Engine) restoreGroups(p store.Pool, s *store.PoolState) bool {
 		return false
 	}
 	e.store.MutateState(p.Name, func(s2 *store.PoolState) {
-		s2.DisabledGroups = nil
+		s2.DisabledGroups = pending
 	})
 	if len(restored) > 0 {
 		e.store.LogEvent(p.Name, "magitrickle", "enabled groups: "+fmt.Sprint(restored))
 	}
-	return true
+	return len(pending) == 0
 }

@@ -416,6 +416,9 @@ func (s *Server) deletePool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// пул ушёл - его устройство могло исчезнуть: сразу прогоняем свип
+	// сирот, не дожидаясь минутного цикла
+	s.orphanSweep()
 	if wasEngine {
 		if _, err := s.applyEngine(); err != nil {
 			s.store.LogEvent(name, "applied", "движок не пересобран после удаления: "+err.Error())
@@ -607,6 +610,49 @@ func (s *Server) deleteConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cascSyncPool(r.PathValue("name"))
 	writeJSON(w, http.StatusOK, map[string]string{"ok": "deleted"})
+}
+
+// deleteConfigs - массовое удаление конфигов пула. Тело {files: [...]} или
+// {all: true}. Одна запись на диск и одна перепроверка пула вместо
+// сотни: по одному удаление 131 конфига стоило 131 перезаписи конфига и
+// проверок (прод 20.12).
+func (s *Server) deleteConfigs(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var req struct {
+		Files []string `json:"files"`
+		All   bool     `json:"all"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, fmt.Errorf("некорректный JSON: %w", err))
+		return
+	}
+	if !req.All && len(req.Files) == 0 {
+		writeErr(w, fmt.Errorf("не выбрано ни одного конфига"))
+		return
+	}
+	var files []string
+	if !req.All {
+		files = req.Files
+	}
+	n, err := s.store.RemoveConfigs(name, files)
+	if err != nil {
+		if n == 0 {
+			writeErr(w, err)
+			return
+		}
+		s.store.LogEvent(name, "configs", fmt.Sprintf("удалено конфигов: %d, часть не удалена: %v", n, err))
+	}
+	// как в одиночном удалении: пул сразу видит новый состав
+	if pool, ok := s.store.Pool(name); ok && pool.Settings.EngineMode == engineMode {
+		if _, err := s.applyEngine(); err != nil {
+			s.store.LogEvent(name, "applied", "движок не пересобран после удаления конфигов: "+err.Error())
+		}
+	} else {
+		s.engine.CheckNow(name)
+	}
+	s.cascSyncPool(name)
+	s.store.LogEvent(name, "configs", fmt.Sprintf("удалено конфигов: %d", n))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": "deleted", "deleted": n})
 }
 
 func (s *Server) enableConfig(w http.ResponseWriter, r *http.Request) {

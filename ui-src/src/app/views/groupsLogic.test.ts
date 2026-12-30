@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 import type { GroupView, Rule } from '../../api/types'
 import {
   backupKind, cascadeOptions, cyclesValid, degradedText, dedupImportRules, dupsEntries, exportStamp, groupHasDup, importVerdict,
-  groupMatchCount, groupMatches, hideOffGroups, hideOffRules, hlSegs, isDeviceGroup, normRuleValue, parseSources,
+  bindingBroken, groupMatchCount, groupMatches, hideOffGroups, hideOffRules, hlSegs, isDeviceGroup, normRuleValue, overrideChip, parseSources,
   parseImportFile, presetRulesLine, showAllRules, srcBadge, srcListInitial,
-  srcModeInitial, setSegmentSource, sourceCoversRouter, warnTitle, wireCascadeSel,
+  srcModeInitial, setSegmentSource, sourceCoversRouter, tgChip, warnTitle, wireCascadeSel,
 } from './groupsLogic'
 
 function g(over: Partial<GroupView>): GroupView {
@@ -96,6 +96,31 @@ describe('degradedText', () => {
     expect(degradedText(g({ degraded: 'iface:nwg7' }))).toBe('временно переключена на запасной интерфейс');
     expect(degradedText(g({ degraded: 'что-то новое' }))).toBe('состояние: что-то новое');
     expect(degradedText(g({}))).toBe('');
+  });
+});
+
+describe('tgChip', () => {
+  const base = { groupId: 'g', name: 'n', device: 'nwg4' };
+  it('группе без адресов DC чипа нет; мёртвый - красный с причиной и кандидатами', () => {
+    expect(tgChip(g({}))).toBeNull();
+    const dead = tgChip(g({ tg: { ...base, alive: false, note: '149.154.167.41:443 не отвечает через nwg4', members: [
+      { member: 'proton', device: 'nwg4', ok: false },
+      { member: 'xhttp-rocket', device: 'tun9', ok: true },
+    ] } }));
+    expect(dead).toMatchObject({ text: 'Telegram: DC не отвечают через nwg4', ok: false });
+    expect(dead!.tip).toContain('149.154.167.41:443 не отвечает через nwg4');
+    expect(dead!.tip).toContain('Кандидаты: proton (nwg4) - не отвечает, xhttp-rocket (tun9) - отвечает');
+  });
+  it('чекер выключен: чип только у группы с адресами DC, серый с подсказкой', () => {
+    expect(tgChip(g({ policy: { tgCheck: 'off' } }))).toBeNull();
+    const off = tgChip(g({ tgOffered: true, policy: { tgCheck: 'off' } }));
+    expect(off).toMatchObject({ text: 'Telegram: чекер выключен', ok: false });
+    expect(off!.tip).toContain('Включить - в окне изменения группы');
+  });
+  it('без цепочки - пометка в чипе и подсказка, как задать запасной', () => {
+    const alone = tgChip(g({ tg: { ...base, alive: true, members: [] } }));
+    expect(alone!.text).toBe('Telegram: DC отвечают через nwg4 · без запасного');
+    expect(alone!.tip).toContain('Запасного туннеля нет');
   });
 });
 
@@ -300,5 +325,57 @@ describe('sourceCoversRouter', () => {
     expect(sourceCoversRouter('10.1.30.0/33', addrs)).toBe(false);
     expect(sourceCoversRouter('10.1.30.0/abc', addrs)).toBe(false);
     expect(sourceCoversRouter('10.1.30.0', addrs)).toBe(false);
+  });
+});
+
+describe('overrideChip', () => {
+  it('без правил привязки чипа нет', () => {
+    expect(overrideChip(g({}))).toBeNull();
+    expect(overrideChip(g({ ipOverride: { enabled: true, rules: [] } }))).toBeNull();
+  });
+  it('включённая привязка: счётчики всего/активно и ok', () => {
+    const chip = overrideChip(g({ ipOverride: { enabled: true, rules: [
+      { sources: ['1.2.3.4/32'], target: '::1' },
+      { on: false, sources: ['5.6.7.8/32'], target: '::2' },
+      { on: true, sources: ['9.9.9.9/32'], target: '::3' },
+    ] } }));
+    expect(chip!.text).toBe('привязка 3/2');
+    expect(chip!.variant).toBe('ok');
+    expect(chip!.tooltip).toContain('правил 3, активно 2');
+  });
+  it('выключенная привязка чипа не даёт вовсе', () => {
+    expect(overrideChip(g({ ipOverride: { enabled: false, rules: [
+      { sources: ['1.2.3.4/32'], target: '::1' },
+    ] } }))).toBeNull();
+  });
+});
+
+describe('bindingBroken', () => {
+  const ovr = { enabled: true, rules: [{ sources: ['1.2.3.4/32'], target: '2001:4860:4860::8888' }] };
+  it('override с v6-целью и интерфейс без рабочего v6 - привязка сломана', () => {
+    expect(bindingBroken(g({ ipOverride: ovr, ipv6Status: 'not_configured' }))).toBe(true);
+    expect(bindingBroken(g({ ipOverride: ovr, ipv6Status: 'no_route' }))).toBe(true);
+    expect(bindingBroken(g({ ipOverride: ovr, ipv6Status: 'unreachable' }))).toBe(true);
+  });
+  it('рабочий v6 и статусы без данных смерть не заявляют', () => {
+    expect(bindingBroken(g({ ipOverride: ovr, ipv6Status: 'ok' }))).toBe(false);
+    expect(bindingBroken(g({ ipOverride: ovr, ipv6Status: 'probe_not_configured' }))).toBe(false);
+    expect(bindingBroken(g({ ipOverride: ovr, ipv6Status: 'not_checked' }))).toBe(false);
+    expect(bindingBroken(g({ ipOverride: ovr }))).toBe(false);
+  });
+  it('без включённого override или без активных v6-целей признака нет', () => {
+    expect(bindingBroken(g({ ipOverride: { ...ovr, enabled: false }, ipv6Status: 'not_configured' }))).toBe(false);
+    expect(bindingBroken(g({
+      ipOverride: { enabled: true, rules: [
+        { on: false, sources: ['1.2.3.4/32'], target: '::1' },
+        { sources: ['1.2.3.4/32'], target: '9.9.9.9' },
+      ] },
+      ipv6Status: 'not_configured',
+    }))).toBe(false);
+  });
+  it('сломанная привязка сералит чип привязки и добавляет причину в тултип', () => {
+    const chip = overrideChip(g({ ipOverride: ovr, ipv6Status: 'not_configured' }));
+    expect(chip!.variant).toBe('muted');
+    expect(chip!.tooltip).toContain('у интерфейса нет IPv6');
   });
 });

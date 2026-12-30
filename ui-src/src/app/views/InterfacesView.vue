@@ -11,10 +11,10 @@ import { useIfaces } from '../../stores/ifaces'
 import { usePools } from '../../stores/status'
 import { useToast } from '../../stores/toast'
 import type { BundleView, IfaceInfo, ProbeConfig } from '../../api/types'
-import { PROBE_DEFAULTS, probeBadgeOf, probeTypeOf, targetOnTypeChange } from './ifacesLogic'
+import { PROBE_DEFAULTS, PROBE_V6_DEFAULTS, ipv6BadgeOf, probeBadgeOf, probeTypeOf, targetOnTypeChange } from './ifacesLogic'
 import { poolProbeBadge } from './ifacesLogic'
 import { agoText } from './poolsLogic'
-import { HEALTH_SOURCE_OPTIONS, memberBadge, useBundleRulesForm } from './bundlesLogic'
+import { HEALTH_SOURCE_OPTIONS, memberBadge, tgGroupLines, useBundleRulesForm } from './bundlesLogic'
 import { G } from '../glossary'
 import BundleDialog from './BundleDialog.vue'
 import CaptchaHost from './CaptchaHost.vue'
@@ -119,6 +119,7 @@ const rows = computed(() =>
       pb: it.mode === 'managed'
         ? poolProbeBadge(it)
         : it.probeStatus ? probeBadgeOf(it.probeStatus) : null,
+      pb6: it.probeV6Status ? ipv6BadgeOf(it.probeV6Status) : null,
       pwhen: it.mode === 'managed' ? agoText(it.probeAt) : '',
     })));
 
@@ -155,6 +156,8 @@ const dlg = ref<{
   device: string
   type: string
   target: string
+  probeV6Type: string
+  probeV6Target: string
   rttOn: boolean
   rtt: string
   saving: boolean
@@ -164,6 +167,10 @@ const probeTypeOptions: UiSelectOption[] = [
   { value: 'http', label: 'HTTP-страница 204' },
   { value: 'icmp', label: 'Ping IP' },
 ];
+const probeV6TypeOptions: UiSelectOption[] = [
+  { value: 'icmp', label: 'Ping IPv6' },
+  { value: 'http', label: 'HTTP-сайт (IPv6)' },
+];
 const wanTypeOptions: UiSelectOption[] = [
   { value: 'http', label: 'HTTP-страница (код 204)' },
   { value: 'icmp', label: 'Ping IP' },
@@ -172,11 +179,15 @@ const wanTypeOptions: UiSelectOption[] = [
 function openProbeDlg(it: IfaceInfo): void {
   const p: Partial<ProbeConfig> = it.probe || {};
   const ptype = p.type || probeTypeOf(p.target || '') || 'http';
+  const p6: Partial<ProbeConfig> = it.probeV6 || {};
+  const p6type = p6.type || probeTypeOf(p6.target || '') || 'icmp';
   dlg.value = {
     open: true,
     device: it.device,
     type: ptype,
     target: p.target || PROBE_DEFAULTS[ptype] || '',
+    probeV6Type: p6type,
+    probeV6Target: p6.target || '',
     rttOn: (p.maxRttMs || 0) > 0,
     rtt: String((p.maxRttMs || 0) > 0 ? p.maxRttMs : 300),
     saving: false,
@@ -226,6 +237,50 @@ async function removeProbe(): Promise<void> {
     dlg.value = null;
   } catch (e) {
     push(e instanceof Error ? e.message : String(e), true);
+    d.saving = false;
+  }
+}
+
+// смена типа v6-пробы: как у v4 - дефолт своего типа меняется на дефолт
+// нового, пользовательская цель остаётся
+function onProbeV6TypeChange(t: string): void {
+  if (!dlg.value) return;
+  dlg.value.probeV6Type = t;
+  const cur = dlg.value.probeV6Target.trim();
+  const curType = probeTypeOf(cur);
+  if (!cur || cur === PROBE_V6_DEFAULTS[curType]) {
+    dlg.value.probeV6Target = PROBE_V6_DEFAULTS[t] || '';
+  }
+}
+
+async function saveProbeV6(): Promise<void> {
+  const d = dlg.value;
+  if (!d) return;
+  const target = d.probeV6Target.trim();
+  if (!target) {
+    push('Укажите цель IPv6-пробы', true);
+    return;
+  }
+  d.saving = true;
+  try {
+    await ifaces.setProbeV6(d.device, { type: d.probeV6Type, target });
+  } catch (e) {
+    push(e instanceof Error ? e.message : String(e), true);
+  } finally {
+    d.saving = false;
+  }
+}
+
+async function removeProbeV6(): Promise<void> {
+  const d = dlg.value;
+  if (!d) return;
+  d.saving = true;
+  try {
+    await ifaces.setProbeV6(d.device, { target: '' });
+    d.probeV6Target = '';
+  } catch (e) {
+    push(e instanceof Error ? e.message : String(e), true);
+  } finally {
     d.saving = false;
   }
 }
@@ -396,6 +451,12 @@ async function saveWan(): Promise<void> {
             : r.it.probeStatus"
           @click="showProbeDetail(r.it)"
         />
+        <UiBadge
+          v-if="r.pb6"
+          :text="r.pb6.short"
+          :variant="r.pb6.variant"
+          :tooltip="r.it.probeV6?.target || r.it.probeV6Status || ''"
+        />
         <span class="sp" />
         <span class="right">
           <template v-if="r.it.mode === 'managed'">
@@ -410,11 +471,11 @@ async function saveWan(): Promise<void> {
             <UiButton
               v-if="r.it.mode === 'external'"
               variant="icon"
-              :tooltip="r.it.probe ? 'проверка настроена' : 'настроить проверку'"
+              :tooltip="r.it.probe || r.it.probeV6 ? 'проверка настроена' : 'настроить проверку'"
               @click="openProbeDlg(r.it)"
             >
               <UiIcon name="gear" /><span
-                v-if="r.it.probe"
+                v-if="r.it.probe || r.it.probeV6"
                 class="star"
               >*</span>
             </UiButton>
@@ -473,7 +534,10 @@ async function saveWan(): Promise<void> {
       </span>
       <span class="bundcnt">групп: {{ (b.groups || []).length }}</span>
       <span class="sp" />
-      <span class="bundcur">{{ b.currentMember ? 'сейчас: ' + b.currentMember : 'не активирован' }}</span>
+      <span
+        v-if="!tgGroupLines(b).length"
+        class="bundcur"
+      >{{ b.currentMember ? 'сейчас: ' + b.currentMember : 'не активирован' }}</span>
       <UiButton
         variant="icon"
         tooltip="изменить набор"
@@ -498,6 +562,24 @@ async function saveWan(): Promise<void> {
         kind="err"
         :text="iss"
       />
+      <!-- telegram-чекер: каждой группе свой туннель по пробе MTProto -->
+      <div
+        v-if="tgGroupLines(b).length"
+        class="bundtg"
+      >
+        <span
+          v-for="g in tgGroupLines(b)"
+          :key="g.groupId"
+          class="bundtgrow"
+        >
+          <b>{{ g.name }}</b> &rarr; {{ g.device }}
+          <span :class="g.alive ? 'tgok' : 'tgdead'">{{ g.alive ? 'отвечает' : 'не отвечает' }}</span>
+          <span
+            v-if="g.note"
+            class="bundcnt"
+          > - {{ g.note }}</span>
+        </span>
+      </div>
     </div>
     <template v-if="bundles.state.list.length">
       <div class="rules">
@@ -636,6 +718,35 @@ async function saveWan(): Promise<void> {
         label="RTT, мс"
         :disabled="!dlg.rttOn"
       />
+      <div class="sect">Отдельная IPv6-проба</div>
+      <UiSelect
+        :model-value="dlg.probeV6Type"
+        :options="probeV6TypeOptions"
+        label="Тип IPv6-пробы"
+        @update:model-value="onProbeV6TypeChange"
+      />
+      <UiInput
+        v-model="dlg.probeV6Target"
+        :label="dlg.probeV6Type === 'http' ? 'Сайт (резолв по AAAA)' : 'IPv6-адрес (ICMP)'"
+        :placeholder="dlg.probeV6Type === 'http' ? 'http://www.google.com/' : '2606:4700:4700::1111'"
+      />
+      <UiHint text="IPv6 проверяется отдельно и не заменяет IPv4-пробу. Недоступность IPv6 не меняет общую оценку пула и не запускает его ротацию. Пустое поле = авто-проверка anycast-DNS Cloudflare по ICMP." />
+      <div class="hrow">
+        <UiButton
+          :disabled="dlg?.saving"
+          :busy="dlg?.saving"
+          @click="saveProbeV6"
+        >
+          Сохранить IPv6-пробу
+        </UiButton>
+        <UiButton
+          variant="danger"
+          :disabled="dlg?.saving"
+          @click="removeProbeV6"
+        >
+          Убрать IPv6-пробу
+        </UiButton>
+      </div>
     </template>
     <template #footer>
       <UiButton
@@ -676,6 +787,21 @@ async function saveWan(): Promise<void> {
 }
 .bundissue {
   width: 100%;
+}
+.bundtg {
+  width: 100%;
+  display: grid;
+  gap: 2px;
+  font-size: 13px;
+}
+.bundtgrow b {
+  font-weight: 600;
+}
+.tgok {
+  color: var(--ok);
+}
+.tgdead {
+  color: var(--err);
 }
 .bundname {
   min-width: 60px;

@@ -51,10 +51,13 @@ type Server struct {
 	// "сохранено, но не перезапущено" от "уже применяется"
 	BindAddr string
 	BindPort int
+	// installProgress - ход скачиваний установок (MT, ядра) и
+	// самообновления: установщики пишут, панель опрашивает по токену
+	installProgress *installProgress
 }
 
 func New(st *store.Store, e *rotator.Engine, b platform.Backend, mt *magitrickle.Client, version string, a *auth.Auth) *Server {
-	return &Server{store: st, engine: e, backend: b, mt: mt, version: version, auth: a}
+	return &Server{store: st, engine: e, backend: b, mt: mt, version: version, auth: a, installProgress: newInstallProgress()}
 }
 
 // cascSyncPool - пересборка правил каскадов, где этот пул ИСТОЧНИК

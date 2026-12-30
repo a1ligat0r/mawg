@@ -7,6 +7,14 @@ export const PROBE_DEFAULTS: Record<string, string> = {
   icmp: '1.1.1.1',
 };
 
+// дефолты отдельной IPv6-пробы (слово владельца 16.12.2026: цель - либо
+// айпишник, либо сайт по AAAA; icmp-дефолт - anycast-DNS Cloudflare,
+// отвечает по v6 из любой сети, тот же адрес - авто-цель бэкенда)
+export const PROBE_V6_DEFAULTS: Record<string, string> = {
+  http: 'http://www.google.com/',
+  icmp: '2606:4700:4700::1111',
+};
+
 export function probeTypeOf(target: string): 'http' | 'icmp' {
   return /^https?:\/\//.test(target) ? 'http' : 'icmp';
 }
@@ -49,4 +57,17 @@ export function poolProbeBadge(
   }
   const ms = it.probeMs || 0;
   return { short: ms > 0 ? `проба: ок ${ms}мс` : 'проба: ок', detail, ok: true };
+}
+
+export function ipv6BadgeOf(status: string): { short: string; variant: 'ok' | 'err' | 'muted' } {
+  switch (status) {
+    case 'not_configured': return { short: 'IPv6 не настроен', variant: 'muted' };
+    case 'probe_not_configured': return { short: 'IPv6-проба не настроена', variant: 'muted' };
+    case 'not_checked': return { short: 'IPv6 не проверен', variant: 'muted' };
+    case 'no_route': return { short: 'нет IPv6-маршрута', variant: 'err' };
+    case 'unreachable': return { short: 'IPv6-цель недоступна', variant: 'err' };
+    case 'ok': return { short: 'IPv6 работает', variant: 'ok' };
+    case 'checking': return { short: 'IPv6 проверяется', variant: 'muted' };
+    default: return { short: 'IPv6: неизвестно', variant: 'muted' };
+  }
 }

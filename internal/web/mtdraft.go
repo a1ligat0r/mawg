@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -255,7 +256,8 @@ func (s *Server) draftDiffs(base, cur []magitrickle.Group) (int, []string, []str
 
 func draftGroupChanged(a, b magitrickle.Group) bool {
 	return a.Name != b.Name || a.Color != b.Color || a.Interface != b.Interface ||
-		a.Enable != b.Enable || !slices.Equal(a.Sources, b.Sources)
+		a.Enable != b.Enable || !slices.Equal(a.Sources, b.Sources) ||
+		!reflect.DeepEqual(a.IpOverride, b.IpOverride)
 }
 
 func draftRulesDiffs(gid string, base, cur []magitrickle.Rule) (int, []string) {
@@ -374,13 +376,65 @@ func stripDraftIDs(g magitrickle.Group) magitrickle.Group {
 	return g
 }
 
+// bundleOwnedIDs - группы, чей интерфейс принадлежит набору: движок
+// переписывает его в рантайме MT мимо черновика, поэтому интерфейс
+// наборной группы черновик не владеет - ни в отображении, ни при
+// применении (прод-кейс 18.12: набор перевёл telegram на warp, активный
+// черновик продолжал показывать tun3 и при «Сохранить» вернул бы назад).
+func (s *Server) bundleOwnedIDs() map[string]bool {
+	out := map[string]bool{}
+	for _, b := range s.store.Bundles() {
+		for _, id := range b.Groups {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// draftRuntimeOwned - копия черновика с движково-владельческими полями из
+// рантайма: интерфейс наборных групп (набор двигает его в MT мимо
+// черновика) и ipOverride всех групп (окно привязки пишет в MT напрямую,
+// setGroupOverride). Панель обязана показывать и считать статусы по
+// актуальному. MT недоступен - черновик возвращается как есть.
+func (s *Server) draftRuntimeOwned(draft []magitrickle.Group) []magitrickle.Group {
+	owned := s.bundleOwnedIDs()
+	if len(owned) == 0 {
+		return draft
+	}
+	rt, _, err := s.mtSnapshotCached()
+	if err != nil {
+		return draft
+	}
+	rtByID := make(map[string]magitrickle.Group, len(rt))
+	for _, g := range rt {
+		rtByID[g.ID] = g
+	}
+	out := make([]magitrickle.Group, len(draft))
+	copy(out, draft)
+	for i := range out {
+		rtg, ok := rtByID[out[i].ID]
+		if !ok {
+			continue
+		}
+		if owned[out[i].ID] {
+			out[i].Interface = rtg.Interface
+		}
+		out[i].IpOverride = rtg.IpOverride
+	}
+	return out
+}
+
 // draftMerge - черновик поверх АКТУАЛЬНОГО MT (114-док): фоновые писатели
 // правят служебные группы (dnszone-*/dns-tunnel/«Служебная: ») между
 // правками пользователя, поэтому их версии берутся из рантайма по ID, а
 // не из черновика; служебная, удалённая фоном, не воскрешается. Группы
 // рантайма, которых в черновике нет (созданы фоном после старта черновика),
-// дописываются в конец; дубли по ID сворачиваются.
-func draftMerge(draft, current []magitrickle.Group) []magitrickle.Group {
+// дописываются в конец; дубли по ID сворачиваются. У наборных групп из
+// рантайма берётся интерфейс (bundleOwnedIDs): набор двигает его в
+// рантайме мимо черновика. IpOverride берётся из рантайма у всех групп:
+// окно привязки пишет в MT напрямую (setGroupOverride), черновик этим
+// не владеет.
+func draftMerge(draft, current []magitrickle.Group, bundleOwned map[string]bool) []magitrickle.Group {
 	curByID := make(map[string]magitrickle.Group, len(current))
 	for _, g := range current {
 		curByID[g.ID] = g
@@ -397,6 +451,14 @@ func draftMerge(draft, current []magitrickle.Group) []magitrickle.Group {
 				merged = append(merged, cg)
 			}
 			continue
+		}
+		if bundleOwned[g.ID] {
+			if cg, ok := curByID[g.ID]; ok {
+				g.Interface = cg.Interface
+			}
+		}
+		if cg, ok := curByID[g.ID]; ok {
+			g.IpOverride = cg.IpOverride
 		}
 		merged = append(merged, stripDraftIDs(g))
 	}
@@ -447,7 +509,7 @@ func (s *Server) mtApplyDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	merged := draftMerge(draft, current)
+	merged := draftMerge(draft, current, s.bundleOwnedIDs())
 	if err := s.mtReplaceGroups(r.Context(), merged); err != nil {
 		s.mtDraftMu.Unlock()
 		writeErr(w, err)

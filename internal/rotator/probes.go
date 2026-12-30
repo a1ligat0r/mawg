@@ -2,12 +2,16 @@ package rotator
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
 	"time"
 
+	"mawg/internal/platform"
 	"mawg/internal/store"
 )
 
@@ -28,6 +32,39 @@ type probeCacheEntry struct {
 	rtt  int
 	err  error
 	at   time.Time
+	// prev - результат предыдущей пробы при перезапуске: пока новая идёт,
+	// статусные читатели показывают его, а не «нет данных» - иначе чип
+	// привязки и политики мигают зелёным в паузах между пробами (живая
+	// проверка 17.12: unreachable через 30с TTL превращался в not_checked)
+	prev *probeCacheEntry
+}
+
+type probeCacheKey struct {
+	device string
+	ipv6   bool
+}
+
+func probeKey(device string, cfg store.ProbeConfig) probeCacheKey {
+	if ip := net.ParseIP(cfg.Target); ip != nil {
+		return probeCacheKey{device: device, ipv6: ip.To4() == nil}
+	}
+	if store.IsHTTPProbe(cfg.Target) {
+		if u, err := url.Parse(cfg.Target); err == nil {
+			if ip := net.ParseIP(u.Hostname()); ip != nil {
+				return probeCacheKey{device: device, ipv6: ip.To4() == nil}
+			}
+		}
+	}
+	return probeCacheKey{device: device}
+}
+
+// probeKeyV6 - ключ v6-слота кэша: http-цель по имени хоста не несёт
+// семейство в себе, поэтому v6-пробы кладём в ipv6-слот явно (v4-http и
+// v6-http одного устройства не должны делить запись кэша).
+func probeKeyV6(device string, cfg store.ProbeConfig) probeCacheKey {
+	k := probeKey(device, cfg)
+	k.ipv6 = true
+	return k
 }
 
 // tickProbes - один секундный тик полосы проб: стартуем максимум одну
@@ -293,6 +330,7 @@ func (e *Engine) probe(p store.Pool) probeResult {
 	if !status.LinkUp {
 		return probeResult{verdict: probeFail, detail: "link down"}
 	}
+	e.refreshPoolProbeV6(p)
 	target := p.Settings.ProbeHost
 	var gotReply bool
 	var rtt int
@@ -312,15 +350,35 @@ func (e *Engine) probe(p store.Pool) probeResult {
 		rttSuffix = fmt.Sprintf(", %s %dms", kind, rtt)
 	}
 	if !gotReply {
-		if status.HandshakeAgo >= 0 && status.HandshakeAgo <= 120 {
+		// рукопожатие без ответа пробы - «ok» только для свежеприменённого
+		// туннеля (см. probeFresh). Раньше хватало свежего рукопожатия, а
+		// мёртвая нода обновляет его сама: пул вечно «ok (http lossy)» при
+		// неработающем интернете, отказы не копились, ротации не было (прод
+		// 20.12: proton на nl-38, три группы молча без интернета)
+		if e.probeFresh(p, status) {
 			if p.Settings.MaxRTTms > 0 {
 				return probeResult{verdict: probeLossy, detail: fmt.Sprintf("ok (handshake %ds ago, %s lossy), отказы не сброшены: задан порог %dms", status.HandshakeAgo, kind, p.Settings.MaxRTTms)}
 			}
 			return probeResult{verdict: probeOK, detail: fmt.Sprintf("ok (handshake %ds ago, %s lossy)", status.HandshakeAgo, kind)}
 		}
-		return probeResult{verdict: probeFail, detail: "probe " + target + " failed"}
+		return probeResult{verdict: probeFail, detail: fmt.Sprintf("probe %s failed (handshake %ds ago, %s без ответа)", target, status.HandshakeAgo, kind)}
 	}
 	return probeResult{verdict: probeOK, rttMs: rtt, reply: true, detail: fmt.Sprintf("ok (handshake %ds ago%s)", status.HandshakeAgo, rttSuffix)}
+}
+
+// probeFresh - туннель применён недавно и ещё не обязан отвечать пробе:
+// рукопожатие при включении проходит и у нерабочего туннеля, ему дают
+// handshakeConfirmAfter на оседание. Свежесть рукопожатия сама по себе не
+// признак: мёртвая нода поддерживает его бесконечно.
+func (e *Engine) probeFresh(p store.Pool, status platform.TunnelStatus) bool {
+	if status.HandshakeAgo < 0 || status.HandshakeAgo > 120 {
+		return false
+	}
+	st := e.store.State(p.Name)
+	if st.AppliedAt.IsZero() {
+		return true // применён вне mawg (до рестарта): момент неизвестен, не наказываем
+	}
+	return e.now().Sub(st.AppliedAt) < handshakeConfirmAfter
 }
 
 type wanCacheEntry struct {
@@ -385,7 +443,21 @@ func (e *Engine) deviceProbe(device string, cfg store.ProbeConfig) *probeCacheEn
 }
 
 func (e *Engine) startDeviceProbe(device string, cfg store.ProbeConfig) *probeCacheEntry {
-	if c := e.probeCache[device]; c != nil && c.cfg == cfg {
+	return e.startDeviceProbeAny(device, cfg, false)
+}
+
+// startDeviceProbeV6 - v6-проба: http-цели гоняются только по AAAA
+// (httpProbeV6), icmp - как обычно; кэш - в v6-слоте устройства.
+func (e *Engine) startDeviceProbeV6(device string, cfg store.ProbeConfig) *probeCacheEntry {
+	return e.startDeviceProbeAny(device, cfg, true)
+}
+
+func (e *Engine) startDeviceProbeAny(device string, cfg store.ProbeConfig, v6 bool) *probeCacheEntry {
+	key := probeKey(device, cfg)
+	if v6 {
+		key = probeKeyV6(device, cfg)
+	}
+	if c := e.probeCache[key]; c != nil && c.cfg == cfg {
 		select {
 		case <-c.done:
 			if e.now().Sub(c.at) < probeStatusTTL {
@@ -396,10 +468,21 @@ func (e *Engine) startDeviceProbe(device string, cfg store.ProbeConfig) *probeCa
 		}
 	}
 	c := &probeCacheEntry{cfg: cfg, done: make(chan struct{}), at: e.now()}
-	e.probeCache[device] = c
+	if old := e.probeCache[key]; old != nil && old.cfg == cfg {
+		select {
+		case <-old.done:
+			c.prev = old
+		default:
+		}
+	}
+	e.probeCache[key] = c
 	go func() {
 		if store.IsHTTPProbe(cfg.Target) {
-			c.ok, c.rtt, c.err = httpProbe(device, cfg.Target, 6*time.Second)
+			if v6 {
+				c.ok, c.rtt, c.err = httpProbeV6(device, cfg.Target, 6*time.Second)
+			} else {
+				c.ok, c.rtt, c.err = httpProbe(device, cfg.Target, 6*time.Second)
+			}
 		} else {
 			c.ok, c.rtt = e.backend.ProbeDevice(device, cfg.Target)
 		}
@@ -412,9 +495,23 @@ func (e *Engine) startDeviceProbe(device string, cfg store.ProbeConfig) *probeCa
 // они живут в кэше с TTL и обновляются фоном: /ifaces отвечает мгновенно,
 // а строки проб не мигают из-за того, что чья-то проба не успела в бюджет.
 func (e *Engine) cachedProbe(device string, cfg store.ProbeConfig) *probeCacheEntry {
+	return e.cachedProbeAny(device, cfg, false)
+}
+
+// cachedProbeV6 - чтение v6-слота кэша (http по имени хоста кладётся
+// сюда startDeviceProbeV6).
+func (e *Engine) cachedProbeV6(device string, cfg store.ProbeConfig) *probeCacheEntry {
+	return e.cachedProbeAny(device, cfg, true)
+}
+
+func (e *Engine) cachedProbeAny(device string, cfg store.ProbeConfig, v6 bool) *probeCacheEntry {
 	e.probeMu.Lock()
 	defer e.probeMu.Unlock()
-	c := e.probeCache[device]
+	key := probeKey(device, cfg)
+	if v6 {
+		key = probeKeyV6(device, cfg)
+	}
+	c := e.probeCache[key]
 	if c == nil || c.cfg != cfg {
 		return nil
 	}
@@ -439,9 +536,138 @@ func (e *Engine) DeviceProbeStatus(device string) string {
 	return ""
 }
 
-func (e *Engine) InvalidateProbeStatus(device string) {
+const (
+	IPv6StatusNotConfigured      = "not_configured"
+	IPv6StatusProbeNotConfigured = "probe_not_configured"
+	IPv6StatusNotChecked         = "not_checked"
+	IPv6StatusNoRoute            = "no_route"
+	IPv6StatusUnreachable        = "unreachable"
+	IPv6StatusOK                 = "ok"
+	IPv6StatusUnknown            = "unknown"
+	IPv6StatusChecking           = "checking"
+)
+
+const ipv6RouteCacheTTL = 10 * time.Second
+
+// DefaultProbeV6Target - цель авто-проверки IPv6 (слово владельца
+// 16.12.2026: «автоматом настроим проверки если есть адрес ipv6»):
+// anycast-DNS Cloudflare отвечает ICMP по v6 из любой сети. Явная
+// ProbeV6 из настроек пула/реестра интерфейсов приоритетнее; пином
+// route6 его же использует openwrt-бэкенд.
+const DefaultProbeV6Target = platform.DefaultProbeV6Target
+
+// autoProbeV6 - незаданная цель заменяется авто-целью: раз на
+// устройстве есть v6-маршруты, доступность проверяем без ручной
+// настройки (пустая ProbeV6 больше не «проба не настроена»).
+func autoProbeV6(p *store.ProbeConfig) *store.ProbeConfig {
+	if p != nil {
+		return p
+	}
+	return &store.ProbeConfig{Type: store.ProbeTypeICMP, Target: DefaultProbeV6Target}
+}
+
+func (e *Engine) ipv6RouteSnapshot() (map[string][]netip.Prefix, bool) {
+	e.ipv6Mu.Lock()
+	if !e.ipv6RoutesAt.IsZero() && e.now().Sub(e.ipv6RoutesAt) < ipv6RouteCacheTTL {
+		routes, ok := e.ipv6Routes, e.ipv6RoutesOK
+		e.ipv6Mu.Unlock()
+		return routes, ok
+	}
+	e.ipv6Mu.Unlock()
+
+	reader, ok := e.backend.(platform.IPv6RouteReader)
+	if !ok {
+		return nil, false
+	}
+	routes, err := reader.IPv6Routes()
+	e.ipv6Mu.Lock()
+	e.ipv6Routes, e.ipv6RoutesOK, e.ipv6RoutesAt = routes, err == nil, e.now()
+	e.ipv6Mu.Unlock()
+	return routes, err == nil
+}
+
+func (e *Engine) invalidateIPv6Routes() {
+	e.ipv6Mu.Lock()
+	e.ipv6RoutesAt = time.Time{}
+	e.ipv6Mu.Unlock()
+}
+
+func (e *Engine) DeviceProbeV6Status(device string) string {
+	return e.ipv6ProbeStatus(device, e.store.IfaceProbeV6(device))
+}
+
+func (e *Engine) DeviceIPv6Status(device string) string {
+	return e.DeviceProbeV6Status(device)
+}
+
+func (e *Engine) PoolIPv6Status(pool store.Pool) string {
+	return e.ipv6ProbeStatus(pool.DeviceName(), pool.Settings.ProbeV6)
+}
+
+func (e *Engine) ipv6ProbeStatus(device string, probe *store.ProbeConfig) string {
+	routes, ok := e.ipv6RouteSnapshot()
+	if !ok {
+		return IPv6StatusUnknown
+	}
+	if !platform.HasIPv6Route(routes, device) {
+		return IPv6StatusNotConfigured
+	}
+	probe = autoProbeV6(probe)
+	if !platform.HasIPv6RouteTo(routes, device, probe.Target) {
+		return IPv6StatusNoRoute
+	}
+	c := e.cachedProbeV6(device, probe.Normalized())
+	if c == nil {
+		c = e.recentProbeV6(device, probe.Normalized())
+	}
+	if c == nil {
+		return IPv6StatusNotChecked
+	}
+	return probeVerdict(c)
+}
+
+// recentProbeV6 - тот же слот кэша без TTL-фильтра: истёкший вердикт
+// держится до прихода нового, вместо «нет данных» между пробами.
+func (e *Engine) recentProbeV6(device string, cfg store.ProbeConfig) *probeCacheEntry {
 	e.probeMu.Lock()
-	delete(e.probeCache, device)
+	defer e.probeMu.Unlock()
+	return e.probeCache[probeKeyV6(device, cfg)]
+}
+
+// probeVerdict - вердикт записи пробы; пока проба перепроверяется,
+// показывается предыдущий вердикт.
+func probeVerdict(c *probeCacheEntry) string {
+	select {
+	case <-c.done:
+		if c.healthy() {
+			return IPv6StatusOK
+		}
+		return IPv6StatusUnreachable
+	default:
+		if c.prev != nil {
+			return probeVerdict(c.prev)
+		}
+		return IPv6StatusChecking
+	}
+}
+
+func (e *Engine) refreshPoolProbeV6(pool store.Pool) {
+	probe := autoProbeV6(pool.Settings.ProbeV6)
+	device := pool.DeviceName()
+	routes, ok := e.ipv6RouteSnapshot()
+	if !ok || !platform.HasIPv6RouteTo(routes, device, probe.Target) {
+		return
+	}
+	e.probeMu.Lock()
+	e.startDeviceProbeV6(device, probe.Normalized())
+	e.probeMu.Unlock()
+}
+
+func (e *Engine) InvalidateProbeStatus(device string) {
+	e.invalidateIPv6Routes()
+	e.probeMu.Lock()
+	delete(e.probeCache, probeCacheKey{device: device})
+	delete(e.probeCache, probeCacheKey{device: device, ipv6: true})
 	e.probeMu.Unlock()
 	e.refreshProbeStatus(device)
 }
@@ -486,12 +712,15 @@ func (e *Engine) refreshProbedExternals() {
 }
 
 func (e *Engine) refreshProbeStatus(device string) {
-	probe := e.store.IfaceProbe(device)
-	if probe == nil {
-		return
-	}
+	probeV6 := autoProbeV6(e.store.IfaceProbeV6(device))
+	routes, routesOK := e.ipv6RouteSnapshot()
 	e.probeMu.Lock()
-	e.startDeviceProbe(device, probe.Normalized())
+	if probe := e.store.IfaceProbe(device); probe != nil {
+		e.startDeviceProbe(device, probe.Normalized())
+	}
+	if routesOK && platform.HasIPv6RouteTo(routes, device, probeV6.Target) {
+		e.startDeviceProbeV6(device, probeV6.Normalized())
+	}
 	e.probeMu.Unlock()
 }
 

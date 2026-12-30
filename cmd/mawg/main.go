@@ -172,6 +172,8 @@ func main() {
 	case "version":
 		fmt.Println(version)
 		return
+	case "tg-probe":
+		os.Exit(cmdTGProbe(flag.Args()[1:]))
 	}
 
 	plat := *platformName
@@ -351,6 +353,7 @@ func main() {
 	go srv.SubUpdateLoop(ctx)
 	go srv.EngineConfigRotateLoop(ctx)
 	go srv.MtGroupOrderLoop(ctx)
+	go srv.OrphanSweepLoop(ctx)
 	go func() {
 		<-ctx.Done()
 		httpServer.Close()

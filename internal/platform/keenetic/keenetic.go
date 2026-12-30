@@ -1,12 +1,13 @@
 package keenetic
 
 import (
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -32,6 +33,10 @@ var (
 
 type Backend struct {
 	token func() string
+	ndmcFn func(string) (string, error)
+	// ipRun - раннер ip-команд пина v6-пробы (см. Apply); подменяется в
+	// тестах, nil - реальный ip с ограничением времени
+	ipRun func(args ...string) (string, error)
 	// dumpMu/dump/dumpAt - общий дамп /rci/show/interface с TTL 5с: ротатор,
 	// Slots и ручные статусы дергают его пачками в один цикл - один HTTP к
 	// ndm вместо пяти; парс один на дамп.
@@ -46,10 +51,10 @@ func New() *Backend { return &Backend{} }
 // 5.2+ RCI без него отдаёт 401 (NDM-4515), заголовок X-NDMA-TKN.
 func (b *Backend) SetTokenProvider(fn func() string) { b.token = fn }
 
-func (b *Backend) rciDo(path string) ([]byte, error) {
+func (b *Backend) rciDoStatus(path string) (int, []byte, error) {
 	req, err := http.NewRequest(http.MethodGet, rciBase+path, nil)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	if b.token != nil {
 		if tk := strings.TrimSpace(b.token()); tk != "" {
@@ -59,10 +64,30 @@ func (b *Backend) rciDo(path string) ([]byte, error) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, body, err
+}
+
+func (b *Backend) rciDo(path string) ([]byte, error) {
+	_, body, err := b.rciDoStatus(path)
+	return body, err
+}
+
+// RciPing - быстрая проверка доступа к локальному RCI: с прошивки 5.2
+// без токена роутер отвечает 401 (NDM-4515). Зовётся настройками панели
+// для индикации у поля токена.
+func (b *Backend) RciPing() error {
+	code, body, err := b.rciDoStatus("/rci/show/version")
+	if err != nil {
+		return err
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(body)))
+	}
+	return nil
 }
 
 func (b *Backend) Name() string { return store.PlatformKeenetic }
@@ -203,6 +228,9 @@ func cleanNdmcError(command string, err error, text string) error {
 }
 
 func (b *Backend) ndmc(command string) (string, error) {
+	if b.ndmcFn != nil {
+		return b.ndmcFn(command)
+	}
 	cmd := exec.Command("/bin/ndmc", "-c", command)
 	out, err := platform.RunBoundedCombined(cmd, 30*time.Second)
 	text := ndmcJunkRe.ReplaceAllString(out, "")
@@ -560,14 +588,15 @@ func (b *Backend) Apply(pool store.Pool, cfg wgconf.Config) error {
 		return err
 	}
 	current, err := b.rciGet("/rci/show/interface/" + slot)
-	if err == nil {
-		for _, p := range current.Wireguard.Peers {
-			if p.PublicKey == "" || p.PublicKey == cfg.Peer.PublicKey {
-				continue
-			}
-			if _, err := b.ndmc("interface " + slot + " no wireguard peer " + p.PublicKey); err != nil {
-				return err
-			}
+	if err != nil {
+		return fmt.Errorf("failed to read current WireGuard peers for %s: %w", slot, err)
+	}
+	for _, p := range current.Wireguard.Peers {
+		if p.PublicKey == "" {
+			continue
+		}
+		if _, err := b.ndmc("interface " + slot + " no wireguard peer " + p.PublicKey); err != nil {
+			return err
 		}
 	}
 	steps := []string{
@@ -592,15 +621,7 @@ func (b *Backend) Apply(pool store.Pool, cfg wgconf.Config) error {
 			"interface "+slot+" ip tcp adjust-mss pmtu",
 		)
 	}
-	if v4 := cfg.FirstIPv4(); v4 != "" {
-		if !strings.Contains(v4, "/") {
-			v4 += "/32"
-		}
-		steps = append(steps,
-			"interface "+slot+" no ip address",
-			"interface "+slot+" ip address "+v4,
-		)
-	}
+	steps = append(steps, addressSteps(slot, cfg)...)
 	keepalive := pool.Settings.Keepalive
 	if cfg.Peer.PersistentKeepalive > 0 {
 		keepalive = cfg.Peer.PersistentKeepalive
@@ -618,12 +639,7 @@ func (b *Backend) Apply(pool store.Pool, cfg wgconf.Config) error {
 		peer+" allow-ips 0.0.0.0/0",
 		peer+" endpoint "+cfg.Endpoint(),
 	)
-	for _, ip := range cfg.Peer.AllowedIPs {
-		if strings.HasPrefix(ip, "::") {
-			steps = append(steps, peer+" allow-ips "+ip)
-			break
-		}
-	}
+	steps = append(steps, allowedIPSteps(peer, cfg.Peer.AllowedIPs)...)
 	if cfg.Peer.PresharedKey != "" {
 		steps = append(steps, peer+" preshared-key "+cfg.Peer.PresharedKey)
 	}
@@ -635,12 +651,90 @@ func (b *Backend) Apply(pool store.Pool, cfg wgconf.Config) error {
 		steps = append(steps, "ip route "+pool.Settings.ProbeHost+" 255.255.255.255 "+slot+" auto")
 	}
 	steps = append(steps, "system configuration save")
+	soft := staleV6ClearStep(peer)
 	for _, s := range steps {
 		if _, err := b.ndmc(s); err != nil {
+			// очистка устаревшего ::/0 не валид применение: часть прошивок
+			// не парсит аргумент (staleV6ClearStep)
+			if s == soft {
+				continue
+			}
 			return err
 		}
 	}
+	// пин v6-цели пробы прямо в kernel (аналог ensureProbePins openwrt):
+	// ndm не строит ядровых маршрутов из allow-ips, и без пина ping -6
+	// падает «Network unreachable» - живой v6-туннель выглядел
+	// «unreachable», v6-гейты фейловера решали по битым данным (кейс owrt
+	// 17.12.2026; precondition выката rev27+ на Кинетик - слово владельца).
+	// Best-effort: отказ пина применению конфига не мешает, ndm-пин v4
+	// продолжает ставиться из шагов выше.
+	if target := platform.ProbeV6PinTarget(pool, cfg); target != "" {
+		runIp := b.ipRun
+		if runIp == nil {
+			runIp = func(args ...string) (string, error) {
+				return platform.RunBoundedOutput(exec.Command(args[0], args[1:]...), 10*time.Second)
+			}
+		}
+		_, _ = runIp("ip", "-6", "route", "replace", target, "dev", DeviceName(slot))
+	}
 	return nil
+}
+
+func allowedIPSteps(peer string, allowed []string) []string {
+	steps := []string{staleV6ClearStep(peer)}
+	for _, raw := range allowed {
+		raw = strings.TrimSpace(raw)
+		ip, _, err := net.ParseCIDR(raw)
+		if err == nil && ip.To4() == nil {
+			steps = append(steps, peer+" allow-ips "+raw)
+		}
+	}
+	return steps
+}
+
+// staleV6ClearStep - очистка устаревшего ::/0 при переходе на v4-only
+// конфиг (bf0fc46). Шаг МЯГКИЙ при исполнении (см. Apply): ndm части
+// прошивок отвечает argument parse error даже при живом ::/0 у пира -
+// сорванный Apply оставлял слот в полуприменённом состоянии и ронял
+// генерацию/ротацию конфигов (прод-Кинетик 17.12.2026). Висящий v6-
+// маршрут на v4-only туннеле безвреден: v6-проба честно уйдёт в
+// unreachable, а очистка дождётся прошивки, которая поймёт синтаксис.
+func staleV6ClearStep(peer string) string {
+	return peer + " no allow-ips ::/0"
+}
+
+// addressSteps - NDM-команды назначения адресов слота. Dual-stack:
+// IPv6-адрес из конфига уходит на слот так же, как v4 (команды проверены
+// live на 5.2 Beta 1: «ipv6 address <addr>/128», «no ipv6 address» -
+// обе идемпотентны, «no ipv6 address» на интерфейсе без адреса NDM
+// принимает без ошибки). IPv4-only конфиги не трогаем - обратная
+// совместимость. Глобальный маршрут по умолчанию НЕ меняем: IPv6 внутри
+// туннеля идёт по маршрутам из allow-ips пира.
+func addressSteps(slot string, cfg wgconf.Config) []string {
+	var steps []string
+	if v4 := cfg.FirstIPv4(); v4 != "" {
+		if !strings.Contains(v4, "/") {
+			v4 += "/32"
+		}
+		steps = append(steps,
+			"interface "+slot+" no ip address",
+			"interface "+slot+" ip address "+v4,
+			"interface "+slot+" no ipv6 address",
+		)
+	}
+	if v6 := cfg.FirstIPv6(); v6 != "" {
+		if !strings.Contains(v6, "/") {
+			v6 += "/128"
+		}
+		if cfg.FirstIPv4() == "" {
+			steps = append(steps, "interface "+slot+" no ipv6 address")
+		}
+		steps = append(steps,
+			"interface "+slot+" ipv6 address "+v6,
+		)
+	}
+	return steps
 }
 
 // applyAsc - asc-параметры слота. I-поля с <r>/<rc>/<rd>-токенами идут
@@ -704,6 +798,12 @@ func (b *Backend) Down(pool store.Pool) error {
 	// считаться занятым - другой пул с тем же адресом (клон warp-конфига)
 	// тогда не включить. Снимаем и адрес (идемпотентно, проверено live).
 	if _, err := b.ndmc("interface " + slot + " no ip address"); err != nil {
+		return err
+	}
+	// IPv6-адрес снимаем тоже: он остаётся «занятым» в конфиге роутера
+	// (то же поведение, что у v4). Команда идемпотентна - на интерфейсе
+	// без IPv6-адреса NDM её принимает без ошибки.
+	if _, err := b.ndmc("interface " + slot + " no ipv6 address"); err != nil {
 		return err
 	}
 	_, err = b.ndmc("interface " + slot + " down")
@@ -781,7 +881,7 @@ func (b *Backend) Probe(pool store.Pool, host string) (bool, int, error) {
 }
 
 func (b *Backend) ProbeDevice(device, target string) (bool, int) {
-	cmd := exec.Command("ping", "-I", device, "-c", "1", "-W", "2", target)
+	cmd := exec.Command("ping", platform.PingArgs(device, target)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return false, 0
@@ -803,6 +903,14 @@ var sysTunnelRe = regexp.MustCompile(`^(tun|tap|wg|awg|nwg)[0-9]+$`)
 
 func (b *Backend) SysTunnels() ([]platform.SlotInfo, error) {
 	return sysTunnelsImpl()
+}
+
+func (b *Backend) IPv6Routes() (map[string][]netip.Prefix, error) {
+	out, err := platform.RunBoundedOutput(exec.Command("ip", "-6", "route", "show", "table", "all"), 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return platform.ParseIPv6Routes(out), nil
 }
 
 func sysTunnelsImpl() ([]platform.SlotInfo, error) {
@@ -878,19 +986,61 @@ func (b *Backend) IfaceHandshake(device string) int {
 // Выбор только по -x ломался, когда скрипт «разряжен» (S98mtc -rw), но
 // существует, а живой вариант - другой (слово владельца 03.11 - кнопка
 // «перезапустить MT»).
+// RestartMagitrickle - рестарт демона. Init-скрипт на Кинетике не всегда
+// останавливает зависший процесс (shutdown-петля Disable под nfMu, док 127;
+// прод 21.12: restart вернул «failed, already running», процесс пережил
+// TERM, правила в ядре не восстановились). Поэтому после рестарта сверяем
+// pid: не сменился - останавливаем жёстко и стартуем заново.
 func (b *Backend) RestartMagitrickle() error {
-	cmd := exec.Command("/bin/sh", "-c", `
-if ps w | grep -v grep | grep -q 'magitrickled-c'; then
-  /opt/etc/init.d/S98mtc restart
-elif ps w | grep -v grep | grep -qE 'magitrickled( |$)'; then
-  /opt/etc/init.d/S99magitrickle restart
-elif [ -x /opt/etc/init.d/S98mtc ]; then
-  /opt/etc/init.d/S98mtc restart
-else
-  /opt/etc/init.d/S99magitrickle restart
-fi`)
-	_, err := platform.RunBoundedCombined(cmd, 60*time.Second)
+	old := b.magitricklePID()
+	if _, err := platform.RunBoundedCombined(mtServiceCmd("/opt/etc/init.d", "restart"), 60*time.Second); err != nil {
+		return err
+	}
+	if old == "" || b.magitricklePID() != old {
+		return nil
+	}
+	// TERM, затем KILL: зависший в отложенном cleanup процесс TERM игнорирует
+	// killall, не pkill: на Entware Кинетика pkill нет (прод 21.12)
+	_, _ = platform.RunBoundedOutput(exec.Command("/bin/sh", "-c",
+		"killall magitrickled 2>/dev/null; sleep 3; killall -9 magitrickled 2>/dev/null"), 20*time.Second)
+	if b.magitricklePID() != "" {
+		return errors.New("magitrickled пережил KILL")
+	}
+	_, err := platform.RunBoundedCombined(mtServiceCmd("/opt/etc/init.d", "start"), 60*time.Second)
 	return err
+}
+
+// mtServiceCmd - действие init-скрипта того демона, что стоит в системе
+// (S98mtc - форк mawg, S99magitrickle - оригинал).
+func mtServiceCmd(initDir, action string) *exec.Cmd {
+	const script = `
+if ps w | grep -v grep | grep -q 'magitrickled-c'; then
+  INITDIR/S98mtc ACTION
+elif ps w | grep -v grep | grep -qE 'magitrickled( |$)'; then
+  INITDIR/S99magitrickle ACTION
+elif [ -x INITDIR/S98mtc ]; then
+  INITDIR/S98mtc ACTION
+else
+  INITDIR/S99magitrickle ACTION
+fi`
+	return exec.Command("/bin/sh", "-c", strings.NewReplacer("INITDIR", initDir, "ACTION", action).Replace(script))
+}
+
+// magitricklePID - pid демона, пусто если не запущен. Форма ps на
+// Кинетике: «PID USER VM STAT COMMAND»; ищем строку, где команда и есть
+// демон (не init-скрипт и не grep).
+func (b *Backend) magitricklePID() string {
+	out, err := platform.RunBoundedOutput(exec.Command("/bin/sh", "-c",
+		"ps w | grep -v grep | grep -E 'magitrickled( |$)'"), 10*time.Second)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, string(rune(10))) {
+		if fields := strings.Fields(line); len(fields) >= 5 && strings.HasPrefix(fields[4], "magitrickled") {
+			return fields[0]
+		}
+	}
+	return ""
 }
 
 func (b *Backend) MTConfigPath() string { return "/opt/var/lib/magitrickle/config.yaml" }

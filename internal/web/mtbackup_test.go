@@ -1,11 +1,13 @@
 package web
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -489,5 +491,214 @@ func TestBackupKeepEndpoints(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("после keep=2 копий %d, want 2", n)
+	}
+}
+
+// кейс ишью #8: перед рестором папку pools переименовали руками - рестор
+// должен сам восстановить подкаталоги и доложить конфиги, а не падать
+// "no such file or directory" на первом файле пулов
+func TestMTBackupFullRestoreAfterPoolsGone(t *testing.T) {
+	magitrickle.SetShadowStorage(nil, nil)
+	script := filepath.Join(t.TempDir(), "init-mawg")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origScript := mawgServiceScript
+	mawgServiceScript = func(bool) string { return script }
+	t.Cleanup(func() { mawgServiceScript = origScript })
+
+	mtSrv, _ := restoreMTServer(t)
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{"settings": map[string]any{"webPort": 9999}})
+	if err := os.WriteFile(filepath.Join(st.Base(), "config.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poolDir := filepath.Join(st.Base(), "pools", "proton")
+	if err := os.MkdirAll(poolDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(poolDir, "ca-1.conf"), []byte("[Interface]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fb := fake.New()
+	e := rotator.New(st, fb, magitrickle.New(mtSrv.URL))
+	srv := New(st, e, fb, magitrickle.New(mtSrv.URL), "test", nil)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/v1/mt/backup", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	entries, _ := os.ReadDir(filepath.Join(st.Base(), "backups"))
+	var full string
+	for _, en := range entries {
+		if strings.HasPrefix(en.Name(), "mawg-full-") {
+			full = en.Name()
+		}
+	}
+	if full == "" {
+		t.Fatal("mawg-full архив не появился")
+	}
+
+	// "прошлый жизнь" стёрт: pools переименована целиком, config.json
+	// переписан - рестор должен вернуть всё из архива
+	if err := os.Rename(filepath.Join(st.Base(), "pools"), filepath.Join(st.Base(), "pools.saved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(st.Base(), "config.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err = http.Post(ts.URL+"/api/v1/mt/restore", "application/json", strings.NewReader(`{"file":"`+full+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("рестор без pools: status %d, body %s", resp.StatusCode, body)
+	}
+	got, err := os.ReadFile(filepath.Join(st.Base(), "pools", "proton", "ca-1.conf"))
+	if err != nil || string(got) != "[Interface]" {
+		t.Fatalf("конфиг пула после рестора: %s, err %v", got, err)
+	}
+	gotCfg, _ := os.ReadFile(filepath.Join(st.Base(), "config.json"))
+	if !strings.Contains(string(gotCfg), "9999") {
+		t.Fatalf("config.json после рестора: %s", gotCfg)
+	}
+}
+
+func multipartFile(t *testing.T, name string, data []byte) (*bytes.Buffer, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &buf, mw.FormDataContentType()
+}
+
+// полный бэкап одним tar.gz с mawg/config.json внутри
+func fullBackupArchive(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	cfg, _ := json.Marshal(map[string]any{"settings": map[string]any{"webPort": 9999}})
+	if err := tw.WriteHeader(&tar.Header{Name: "mawg/config.json", Mode: 0o600, Size: int64(len(cfg))}); err != nil {
+		t.Fatal(err)
+	}
+	tw.Write(cfg)
+	tw.Close()
+	gz.Close()
+	return buf.Bytes()
+}
+
+// загрузка с ПК: валидный полный бэкап появляется в списке, мусор и
+// чужие имена отбиваются, дубль имени - 409, удаление убирает файл
+func TestMTBackupUploadAndDelete(t *testing.T) {
+	magitrickle.SetShadowStorage(nil, nil)
+	mtSrv, _ := restoreMTServer(t)
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb := fake.New()
+	e := rotator.New(st, fb, magitrickle.New(mtSrv.URL))
+	srv := New(st, e, fb, magitrickle.New(mtSrv.URL), "test", nil)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// валидный полный бэкап
+	arc := fullBackupArchive(t)
+	body, ctype := multipartFile(t, "mawg-full-20990101-000000.tar.gz", arc)
+	resp, err := http.Post(ts.URL+"/api/v1/mt/backups", ctype, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("upload полного: status %d", resp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(st.Base(), "backups", "mawg-full-20990101-000000.tar.gz")); err != nil {
+		t.Fatalf("файл после upload: %v", err)
+	}
+
+	// дубль имени - 409
+	body, ctype = multipartFile(t, "mawg-full-20990101-000000.tar.gz", arc)
+	resp, err = http.Post(ts.URL+"/api/v1/mt/backups", ctype, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("дубль имени: status %d, want 409", resp.StatusCode)
+	}
+
+	// чужое имя и мусорное содержимое
+	body, ctype = multipartFile(t, "other.tar.gz", arc)
+	resp, err = http.Post(ts.URL+"/api/v1/mt/backups", ctype, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("чужое имя: status %d", resp.StatusCode)
+	}
+	body, ctype = multipartFile(t, "mawg-full-20990101-000001.tar.gz", []byte("not a gzip"))
+	resp, err = http.Post(ts.URL+"/api/v1/mt/backups", ctype, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("мусорный архив: status %d", resp.StatusCode)
+	}
+
+	// shadow без групп тоже отбивается
+	body, ctype = multipartFile(t, "mt-shadow-20990101-000000.conf", []byte(`{"groups":[]}`))
+	resp, err = http.Post(ts.URL+"/api/v1/mt/backups", ctype, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("shadow без групп: status %d", resp.StatusCode)
+	}
+
+	// удаление: чужое имя - 400, существующий - файл пропал
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/mt/backups/..%2Fconfig.json", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("traversal в удалении: status %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/mt/backups/mawg-full-20990101-000000.tar.gz", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("удаление: status %d", resp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(st.Base(), "backups", "mawg-full-20990101-000000.tar.gz")); !os.IsNotExist(err) {
+		t.Fatalf("файл после удаления: %v", err)
 	}
 }

@@ -34,7 +34,61 @@ type Group struct {
 	// форк не ставит mangle OUTPUT-прыжок. Гейт LocalOnlySupported
 	// обязателен: старые ревизии поле молча проигнорируют.
 	LocalOnly bool   `json:"localOnly,omitempty"`
-	Rules     []Rule `json:"rules,omitempty"`
+	// IpOverride (rev27+): настройки IP Override группы - Native Relay
+	// исполняется MagiTrickle, MAWG только управляет. отсутствие поля
+	// в PUT СОХРАНЯЕТ существующую конфигурацию на стороне MT (nil-
+	// семантика GroupReq.IpOverride), присутствие = полная замена.
+	// Гейт IpOverrideSupported обязателен: старые ревизии поле проигнорируют.
+	IpOverride *GroupOverride `json:"ipOverride,omitempty"`
+	Rules      []Rule         `json:"rules,omitempty"`
+}
+
+// GroupOverride - IP Override группы MagiTrickle (rev27+). Выключено по
+// умолчанию; nil = функция не настроена (отсутствие в конфиге группы).
+type GroupOverride struct {
+	Enabled bool           `json:"enabled"`
+	Rules   []OverrideRule `json:"rules,omitempty"`
+}
+
+// OverrideRule - одно правило подмены: исходные IPv4/IPv4-CIDR -> адрес
+// назначения (IPv4 или IPv6, порт оригинала соединения сохраняется).
+// On=nil означает включённое правило (импорт sing-box не несёт
+// выключенных правил); порядок правил значим - первое совпадение.
+type OverrideRule struct {
+	On      *bool    `json:"on,omitempty"`
+	Sources []string `json:"sources"`
+	Target  string   `json:"target"`
+}
+
+// RelayGroupStatus - listener одной relay-группы MagiTrickle
+// (GET /api/v1/relay/status, rev27+; формат relay.ServerStatus MT).
+// Connections перечисляет только сейчас активные исходящие соединения.
+type RelayConnectionStatus struct {
+	Original string `json:"original"`
+	Target   string `json:"target"`
+	Device   string `json:"device"`
+	Family   string `json:"family"`
+}
+
+type RelayGroupStatus struct {
+	GroupID     string                  `json:"groupId"`
+	Port        int                     `json:"port"`
+	Active      int64                   `json:"active"`
+	OK          int64                   `json:"ok"`
+	Failed      int64                   `json:"failed"`
+	ApplyError  string                  `json:"applyError,omitempty"`
+	Connections []RelayConnectionStatus `json:"connections,omitempty"`
+}
+
+// RelayStatusRes - состояние Native Relay MagiTrickle. Running=false при
+// выключенном IP Override (listener'ов нет, фоновой нагрузки нет).
+// Active/OK/Failed - суммарные счётчики всех групп.
+type RelayStatusRes struct {
+	Running bool               `json:"running"`
+	Active  int64              `json:"active"`
+	OK      int64              `json:"ok"`
+	Failed  int64              `json:"failed"`
+	Groups  []RelayGroupStatus `json:"groups"`
 }
 
 type Client struct {
@@ -134,10 +188,17 @@ type statusError struct {
 	method string
 	path   string
 	code   int
+	// body - текст ошибки MagiTrickle из тела ответа (живой кейс
+	// 17.12.2026: голый «status 500» в тосте панели ничего не говорит,
+	// а MT уже несёт причину - нетфилтер-ошибки применения)
+	body string
 }
 
 func (e *statusError) Error() string {
-	return fmt.Sprintf("%s %s: status %d", e.method, e.path, e.code)
+	if e.body != "" {
+		return fmt.Sprintf("MagiTrickle %s %s: status %d: %s", e.method, e.path, e.code, e.body)
+	}
+	return fmt.Sprintf("MagiTrickle %s %s: status %d", e.method, e.path, e.code)
 }
 
 // ретраить можно только ошибки до доставки запроса: ответ с ошибкой или
@@ -181,7 +242,10 @@ func (c *Client) call(ctx context.Context, method, path string, body any, out an
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return &statusError{method: method, path: path, code: resp.StatusCode}
+		// причина отказа MagiTrickle - в теле; без него панель видит
+		// только «status 500» и не понимает, что именно не применилось
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return &statusError{method: method, path: path, code: resp.StatusCode, body: strings.TrimSpace(string(msg))}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
@@ -538,6 +602,18 @@ func (c *Client) AddGroups(ctx context.Context, add []Group) error {
 		}
 		return append(groups, add...), true
 	})
+}
+
+// RelayStatus - состояние Native Relay MagiTrickle (rev27+): listener'ы,
+// порты и счётчики по группам с включённым IP Override. При выключенной
+// функции Running=false и пустой список listener'ов. На старых ревизиях
+// MT (без гейта IpOverrideSupported) вызов не делать - 404.
+func (c *Client) RelayStatus(ctx context.Context) (RelayStatusRes, error) {
+	var out RelayStatusRes
+	if err := c.call(ctx, http.MethodGet, "/api/v1/relay/status", nil, &out); err != nil {
+		return RelayStatusRes{}, err
+	}
+	return out, nil
 }
 
 // ReplaceGroups заменяет ВЕСЬ список групп (восстановление из бэкапа)

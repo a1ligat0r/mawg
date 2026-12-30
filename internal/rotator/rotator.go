@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mawg/internal/cascade"
@@ -45,6 +47,11 @@ type Engine struct {
 	mtEverAlive bool
 	mtRestarts  []time.Time // автоперезапуски за скользящий час (бюджет)
 	mtSyncAt    time.Time
+	// mtStateMu закрывает mtHealAt, mtRestarts, mtEverAlive, mtSyncAt. Раньше
+	// их писал только основной цикл; ручные проверки из панели
+	// (CheckBundlesSoon) ходят параллельно с ним, и монитор писал одни и
+	// те же поля из двух горутин (гонка, поймана детектором на VM 20.12)
+	mtStateMu sync.Mutex
 	// lastProbeVersion - версия MT на момент последней пробы совместимости
 	// (перепроверка при смене версии: пользователь обновил MT - липкий
 	// флаг глючности с прошлого старта панели должен сняться сам).
@@ -53,18 +60,37 @@ type Engine struct {
 
 	ifaceAt time.Time
 
-	probeMu     sync.Mutex
-	probeCache  map[string]*probeCacheEntry
-	tunnelAddrs map[string]string
-	tunnelAt    time.Time
+	probeMu      sync.Mutex
+	probeCache   map[probeCacheKey]*probeCacheEntry
+	tunnelAddrs  map[string]string
+	tunnelAt     time.Time
+	ipv6Mu       sync.Mutex
+	ipv6Routes   map[string][]netip.Prefix
+	ipv6RoutesAt time.Time
+	ipv6RoutesOK bool
 
-	casc       *cascade.Manager
-	sniqW      *sniqWorker
-	aghW       *aghWorker
-	tickN      int
-	polFails   map[string]int
-	polOks     map[string]int
-	polSamples map[string]*probeCacheEntry
+	casc   *cascade.Manager
+	sniqW  *sniqWorker
+	tgMu   sync.Mutex
+	tg     map[string]*tgGroup // telegram-чекер: id группы -> состояние
+	tgTick int                 // тики чекера (своя горутина)
+	// tgManaged - группы последнего прохода чекера. Атомарный указатель:
+	// марафон проб держит tgMu минутами (прод 21.12 - домашка стояла в
+	// очереди 5 минут), кэш читается без замка
+	tgManaged atomic.Pointer[map[string]bool]
+	tgKick    chan struct{} // ручной запуск прохода чекера
+	// закрывается, когда первый проход чекера записал свои группы:
+	// проход наборов ждёт его перед первым своим тиком (один раз)
+	tgFirst     chan struct{}
+	tgFirstOnce sync.Once
+	aghW        *aghWorker
+	tickN       int
+	polFails    map[string]int
+	polOks      map[string]int
+	polSamples  map[string]*probeCacheEntry
+	// degStaleMiss - счётчик циклов, сколько флаг degraded указывает на
+	// несуществующий исходный интерфейс (clearStaleDegraded)
+	degStaleMiss map[string]int
 
 	lane     map[string]time.Time // фоновые пробы в полёте: пул -> старт
 	laneMu   sync.Mutex
@@ -85,6 +111,7 @@ func (e *Engine) ifaceTouched() {
 	e.probeMu.Lock()
 	e.tunnelAt = time.Time{}
 	e.probeMu.Unlock()
+	e.invalidateIPv6Routes()
 }
 
 func (e *Engine) settleAfterIfaceOp() {
@@ -108,11 +135,15 @@ func New(st *store.Store, b platform.Backend, mt *magitrickle.Client) *Engine {
 		wake:          make(chan string, 32),
 		lastApply:     map[string]time.Time{},
 		bundleTrust:   map[string]*bundleTrust{},
-		probeCache:    map[string]*probeCacheEntry{},
+		tgKick:        make(chan struct{}, 1),
+		tgFirst:       make(chan struct{}),
+		tg:            map[string]*tgGroup{},
+		probeCache:    map[probeCacheKey]*probeCacheEntry{},
 		tunnelAddrs:   map[string]string{},
 		polFails:      map[string]int{},
 		polOks:        map[string]int{},
 		polSamples:    map[string]*probeCacheEntry{},
+		degStaleMiss:  map[string]int{},
 		lane:          map[string]time.Time{},
 		startDue:      map[string]time.Time{},
 		smartPause:    5 * time.Second,
@@ -256,6 +287,8 @@ func (e *Engine) Start(parent context.Context) {
 	if e.sniqW != nil {
 		go e.sniqW.loop(ctx)
 	}
+	go e.tgLoop(ctx)
+	go e.mtMonitorLoop(ctx)
 	if e.aghW != nil {
 		go e.aghW.loop(ctx)
 	}

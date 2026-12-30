@@ -3,6 +3,7 @@ package openwrt
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -300,6 +301,7 @@ func (b *Backend) Apply(pool store.Pool, cfg wgconf.Config) error {
 		batch = append(batch, "set "+peerRef+"persistent_keepalive='"+strconv.Itoa(keepalive)+"'")
 	}
 	batch = append(batch, probeRoute(pool.Settings.ProbeHost, name)...)
+	batch = append(batch, probeRouteV6(pool, cfg, name)...)
 	script := "uci -q batch <<'EOF'\n" + strings.Join(batch, "\n") + "\ncommit network\nEOF"
 	if out, err := runShell(script); err != nil {
 		return fmt.Errorf("uci: %v: %s", err, out)
@@ -311,6 +313,7 @@ func (b *Backend) Apply(pool store.Pool, cfg wgconf.Config) error {
 	if _, err := run("ifup", name); err != nil {
 		return fmt.Errorf("ifup: %v", err)
 	}
+	ensureProbePins(pool, cfg, name)
 	return nil
 }
 
@@ -320,6 +323,14 @@ n=$(uci show network 2>/dev/null | grep -c '=route$'); i=0
 while [ "$i" -lt "$n" ]; do
   if [ "$(uci -q get network.@route[$i].interface 2>/dev/null)" = "` + name + `" ]; then
     uci -q delete network.@route[$i]; n=$((n-1))
+  else
+    i=$((i+1))
+  fi
+done
+n=$(uci show network 2>/dev/null | grep -c '=route6$'); i=0
+while [ "$i" -lt "$n" ]; do
+  if [ "$(uci -q get network.@route6[$i].interface 2>/dev/null)" = "` + name + `" ]; then
+    uci -q delete network.@route6[$i]; n=$((n-1))
   else
     i=$((i+1))
   fi
@@ -354,6 +365,38 @@ func probeRoute(probeHost, name string) []string {
 		"set network.@route[-1].interface='" + name + "'",
 		"set network.@route[-1].target='" + probeHost + "'",
 		"set network.@route[-1].netmask='255.255.255.255'",
+	}
+}
+
+// probeRouteV6 - пин маршрута v6-цели пробы (аналог v4-пина 1.1.1.1/32):
+// route_allowed_ip='0' не создаёт ядровых маршрутов из AllowedIPs, и без
+// пина ping -6 падает «Network unreachable» ещё до туннеля - v6 WARP при
+// живом туннеле выглядел «недоступным» (живой кейс owrt 16.12.2026).
+func probeRouteV6(pool store.Pool, cfg wgconf.Config, name string) []string {
+	target := platform.ProbeV6PinTarget(pool, cfg)
+	if target == "" {
+		return nil
+	}
+	return []string{
+		"add network route6",
+		"set network.@route6[-1].interface='" + name + "'",
+		"set network.@route6[-1].target='" + target + "'",
+	}
+}
+
+// ensureProbePins - гарантия пинов пробы в kernel: netifd после
+// reload+ifup иногда не ставит статические uci-маршруты (живой кейс owrt
+// 17.12.2026: пин route6 пробы warp был в uci, в kernel не появился -
+// авто-проба v6 отвечала «unreachable» при живом туннеле и рабочем
+// policy-маршруте группы; повторный ifup руками ставил). Ставим
+// напрямую и идемпотентно (replace дублей не плодит); отказ не фатален:
+// uci-пин остаётся, netifd может поставить его позже.
+func ensureProbePins(pool store.Pool, cfg wgconf.Config, name string) {
+	if store.ValidProbeHost(pool.Settings.ProbeHost) {
+		_, _ = run("ip", "route", "replace", pool.Settings.ProbeHost, "dev", name)
+	}
+	if target := platform.ProbeV6PinTarget(pool, cfg); target != "" {
+		_, _ = run("ip", "-6", "route", "replace", target, "dev", name)
 	}
 }
 
@@ -581,7 +624,7 @@ func (b *Backend) Probe(pool store.Pool, host string) (bool, int, error) {
 }
 
 func (b *Backend) ProbeDevice(device, target string) (bool, int) {
-	cmd := prep(exec.Command("ping", "-I", device, "-c", "1", "-W", "2", target))
+	cmd := prep(exec.Command("ping", platform.PingArgs(device, target)...))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return false, 0
@@ -593,6 +636,14 @@ var sysTunnelRe = regexp.MustCompile(`^(tun|tap|wg|awg)[0-9]+$`)
 
 func (b *Backend) SysTunnels() ([]platform.SlotInfo, error) {
 	return sysTunnelsImpl("/sys/class/net", run)
+}
+
+func (b *Backend) IPv6Routes() (map[string][]netip.Prefix, error) {
+	out, err := run("ip", "-6", "route", "show", "table", "all")
+	if err != nil {
+		return nil, err
+	}
+	return platform.ParseIPv6Routes(out), nil
 }
 
 func sysTunnelsImpl(netDir string, command func(string, ...string) (string, error)) ([]platform.SlotInfo, error) {

@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-function tlog(v: unknown) { console.log('CFGDL:', v) }
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import PoolCard from './PoolCard.vue'
@@ -452,14 +451,16 @@ describe('PoolCard - мутации', () => {
     await vi.waitFor(() => expect(downBtn().attributes('disabled')).toBeUndefined());
 
     // строки перезапрашиваем - после refresh DOM мог перерисоваться
-    await w.findAll('.cfgrow')[0].find('input[type=checkbox]').setValue(false);
+    // в строке два чекбокса: выделение для массового удаления и тумблер
+    // «в ротации»; тесты тумблера берут его явно
+    await w.findAll('.cfgrow')[0].find('.cfgctl input[type=checkbox]').setValue(false);
     await vi.waitFor(() => {
       const t = f.mock.calls.find((c) => (c[0] as string).endsWith('/configs/a.conf/enable'));
       expect(JSON.parse(t![1]!.body as string)).toEqual({ enabled: false });
     });
     // busy общий на карточку - ждём сброса перед следующим кликом
     await vi.waitFor(() =>
-      expect(w.findAll('.cfgrow')[0].find('input[type=checkbox]').attributes('disabled')).toBeUndefined());
+      expect(w.findAll('.cfgrow')[0].find('.cfgctl input[type=checkbox]').attributes('disabled')).toBeUndefined());
 
     await w.findAll('.cfgrow')[2].findAll('button').find((b) => b.attributes('title') === 'удалить конфиг')!.trigger('click');
     await vi.waitFor(() => {
@@ -746,7 +747,7 @@ describe('PoolCard - скачивание по уровню конфига (ан
     ],
   };
 
-  it('голый WG - только он сам; awg2 - WG (снять) + AWG (как есть); awg3 - никаких', () => {
+  it('голый WG - только он сам; awg2 и awg3 - WG (снять) + AWG (как есть)', () => {
     const w = makeCard(levelsPool);
     const html = w.html();
     // plain (голый WG): только как есть, ничего не накидываем
@@ -755,9 +756,9 @@ describe('PoolCard - скачивание по уровню конфига (ан
     // awg2: WG антиобфускация + AWG как есть (свои поля)
     expect(html).toContain('configs/b.conf?variant=plain');
     expect(html).toContain('configs/b.conf"');
-    // awg3: преобразований не предлагаем
-    expect(html).not.toContain('c.conf?variant');
-    tlog(html.match(/href="[^"]*configs[^"]*"/g));
+    // awg3: те же две, WG снимает весь набор, AWG как есть
+    expect(html).toContain('configs/c.conf?variant=plain');
+    expect(html).toContain('configs/c.conf"');
     w.unmount();
   });
 });

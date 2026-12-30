@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { UiBadge, UiBusyOverlay, UiButton, UiDialog, UiHelp, UiHint, UiIcon, UiSwitch } from '../../components/ui'
 import { usePoolActions } from '../../stores/pools'
+import { useConfirm } from '../../stores/confirm'
 import { useToast } from '../../stores/toast'
 import { useSecrets } from '../secrets'
 import { occupiedV4, nextFreeV4, providerOf, crossPoolCollisionOf } from './poolsLogic'
@@ -15,6 +16,7 @@ import { usePools, useStatus } from '../../stores/status'
 // едут wireguard-эндпоинтами движка (95-док), у нативных - обычная ротация.
 const props = defineProps<{ pool: PoolView }>();
 const { push } = useToast();
+const { confirm } = useConfirm();
 const a = usePoolActions();
 const secrets = useSecrets();
 const isEng = computed(() => props.pool.settings.engineMode === 'singbox');
@@ -92,6 +94,52 @@ function cfgAct(key: string, fn: () => Promise<void>): void {
   void run(key, fn);
 }
 const coolMin = (sec?: number) => Math.ceil((sec || 0) / 60);
+
+// массовое выделение и удаление конфигов (прод 20.12: 131 забаненный
+// конфиг одним махом, руками - никак). Выбранные хранятся файлами: после
+// обновления списка выбор не расползается
+const picked = ref<Set<string>>(new Set());
+const configs = computed(() => props.pool.configs || []);
+const allPicked = computed(() => configs.value.length > 0 && configs.value.every((c) => picked.value.has(c.file)));
+const somePicked = computed(() => picked.value.size > 0 && !allPicked.value);
+const allBox = ref<HTMLInputElement | null>(null);
+watch([somePicked, allPicked], async () => {
+  await nextTick();
+  // частичное выделение: чекбокс «все» показывает квадрат (indeterminate)
+  if (allBox.value) allBox.value.indeterminate = somePicked.value;
+}, { immediate: true });
+watch(configs, (list) => {
+  const alive = new Set(list.map((c) => c.file));
+  const kept = [...picked.value].filter((f) => alive.has(f));
+  if (kept.length !== picked.value.size) picked.value = new Set(kept);
+});
+function togglePick(file: string, on: boolean): void {
+  const next = new Set(picked.value);
+  if (on) next.add(file); else next.delete(file);
+  picked.value = next;
+}
+function toggleAll(): void {
+  picked.value = allPicked.value ? new Set() : new Set(configs.value.map((c) => c.file));
+}
+async function deletePicked(all: boolean): Promise<void> {
+  const files = all ? [] : [...picked.value];
+  const n = all ? configs.value.length : files.length;
+  if (!n) return;
+  const ok = await confirm({
+    title: all ? 'Удалить все конфиги?' : 'Удалить выбранные конфиги?',
+    text: all
+      ? `Будут удалены все ${n} конфигов пула «${props.pool.name}» вместе с активным. Пул тут же применит следующий свободный или уйдёт во фоллбэк. Отменить нельзя.`
+      : `Будут удалены конфигов: ${n}. Отменить нельзя.`,
+    okLabel: 'Удалить',
+  });
+  if (!ok) return;
+  await run('bulkdel', async () => {
+    const deleted = await a.delCfgs(props.pool.name, files);
+    picked.value = new Set();
+    push(`Удалено конфигов: ${deleted}`);
+    await refreshStatus();
+  });
+}
 
 // просмотр конфига как он сейчас лежит на роутере (слово владельца 20.11):
 // raw-файл, приватный режим блюрит через .secret (клик - раскрыть)
@@ -228,6 +276,38 @@ async function copyConfig(): Promise<void> {
       />
       <pre class="cfgview secret">{{ viewText }}</pre>
     </UiDialog>
+    <div
+      v-if="configs.length"
+      class="cfgbulk"
+    >
+      <label class="cfgpick">
+        <input
+          ref="allBox"
+          type="checkbox"
+          :checked="allPicked"
+          :disabled="!!busy"
+          @change="toggleAll"
+        >
+        все
+      </label>
+      <UiButton
+        variant="danger"
+        :disabled="!picked.size || !!busy"
+        :busy="busy === 'bulkdel'"
+        @click="deletePicked(false)"
+      >
+        удалить выбранные ({{ picked.size }})
+      </UiButton>
+      <UiButton
+        variant="ghost"
+        danger-icon
+        :disabled="!!busy"
+        tooltip="удалить все конфиги пула одним махом: например, когда провайдер забанил их"
+        @click="deletePicked(true)"
+      >
+        удалить все ({{ configs.length }})
+      </UiButton>
+    </div>
     <div class="cfglist">
       <div
         v-for="(c, i) in pool.configs || []"
@@ -235,8 +315,24 @@ async function copyConfig(): Promise<void> {
         class="cfgrow"
         :class="cfgRowClass(c)"
       >
+        <label class="cfgpick">
+          <input
+            type="checkbox"
+            :checked="picked.has(c.file)"
+            :disabled="!!busy"
+            @change="togglePick(c.file, ($event.target as HTMLInputElement).checked)"
+          >
+        </label>
         <span class="cfgmain">
           <span class="cfgname">{{ c.original }}</span>
+          <!-- версия обфускации чипом: какой клиент нужен этому зоопарку
+               полей (wg не чипуем, чистый WireGuard и так очевиден) -->
+          <UiBadge
+            v-if="c.awgVer && c.awgVer !== 'wg'"
+            :text="c.awgVer"
+            variant="warn"
+            tooltip="минимальная версия AmneziaWG, которая поднимет этот конфиг: 2.0 - Jc/S/H/I-поля, 3.0 - HP-ключ и таймеры handshake, 3.1 - ещё и флаги randomTrailers/disableCookies"
+          />
           <UiBadge
             v-if="c.file === pool.activeFile"
             text="активен"
@@ -273,12 +369,13 @@ async function copyConfig(): Promise<void> {
           </UiButton>
           <!-- явный выбор активного конфига (слово владельца): бэкенд-эндпоинт
                /activate был, UI не выставлял; конфликт адресов валидирует сервер -->
-          <!-- скачивание для внешнего клиента - по уровню конфига (слово
-               владельца, третья правка): голый WG - только он сам
-               (ничего не накидываем; AWG-вариант - возможно в будущем,
-               другим цветом с пометкой «наша обфускация»); 2.0 - обе:
+          <!-- скачивание для внешнего клиента - по уровню конфига:
+               голый WG - только он сам (ничего не накидываем); 2.0 -
                WG = антиобфускация (снять поля, комментарии остаются),
-               AWG = как есть со своими полями; 3.x - никаких -->
+               AWG = как есть со своими полями; 3.x - те же две:
+               WG снимает и 3.x-поля (настоящий 3.x голым скорее всего
+               не заведётся - пробовать или нет, решает скачивающий),
+               AWG = как есть -->
           <a
             v-if="c.awg === 'plain'"
             class="cfgdl"
@@ -298,6 +395,20 @@ async function copyConfig(): Promise<void> {
               :href="`/api/v1/pools/${encodeURIComponent(pool.name)}/configs/${encodeURIComponent(c.file)}`"
               :download="c.file"
               title="скачать как есть (поля обфускации уже в конфиге)"
+            >AWG</a>
+          </template>
+          <template v-else-if="c.awg === 'awg3'">
+            <a
+              class="cfgdl"
+              :href="`/api/v1/pools/${encodeURIComponent(pool.name)}/configs/${encodeURIComponent(c.file)}?variant=plain`"
+              :download="c.file"
+              title="антиобфускация: снять все поля AmneziaWG, включая 3.x (голый WireGuard; настоящий 3.x без них скорее всего не заведётся)"
+            >WG</a>
+            <a
+              class="cfgdl"
+              :href="`/api/v1/pools/${encodeURIComponent(pool.name)}/configs/${encodeURIComponent(c.file)}`"
+              :download="c.file"
+              title="скачать как есть (поля обфускации 3.x уже в конфиге)"
             >AWG</a>
           </template>
           <UiButton
@@ -353,6 +464,21 @@ async function copyConfig(): Promise<void> {
 </template>
 
 <style scoped>
+.cfgbulk {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 4px 0 6px;
+}
+.cfgpick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--dim);
+}
 .cfg {
   margin-top: 10px;
   position: relative; /* якорь оверлея «идёт применение» */
@@ -391,6 +517,11 @@ async function copyConfig(): Promise<void> {
   gap: 6px;
   min-width: 0;
   flex-wrap: wrap;
+  /* имя занимает всё место между галочкой и кнопками и стоит вплотную к
+     галочке; без растяжения space-between прижимал его к кнопкам */
+  flex: 1;
+  justify-content: flex-start;
+  text-align: left;
 }
 .cfgname {
   overflow: hidden;

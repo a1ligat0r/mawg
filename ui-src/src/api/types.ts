@@ -16,6 +16,8 @@ export interface Rule {
 export interface GroupPolicy {
   onDead?: '' | 'direct' | 'iface'
   iface?: string
+  // чекер Telegram для группы с адресами DC: 'off' = выключен, пусто = включён
+  tgCheck?: '' | 'off'
   sourcesMode?: '' | 'all' | 'all+router' | 'list'
   sources?: string[]
   sourcesRouter?: boolean
@@ -43,6 +45,51 @@ export interface Group {
   enable: boolean
   sources?: string[]
   rules?: Rule[]
+  // IP Override группы (форк rev27+): Native Relay исполняется MagiTrickle,
+  // панель только управляет. отсутствие = функция не настроена.
+  ipOverride?: GroupOverride
+}
+
+// Одно правило подмены: исходные IPv4/IPv4-CIDR → цель IPv4 или IPv6
+// (порт оригинального соединения сохраняется MagiTrickle). on=false -
+// правило выключено; порядок правил значим (первое совпадение побеждает).
+export interface OverrideRule {
+  on?: boolean
+  sources: string[]
+  target: string
+}
+
+export interface GroupOverride {
+  enabled: boolean
+  rules?: OverrideRule[]
+}
+
+// Состояние Native Relay MagiTrickle (GET /api/v1/relay/status, прокси
+// панели): формат relay.ServerStatus MT - listener'ы по группам с
+// включённым IP Override плюс суммарные счётчики.
+export interface RelayGroupStatus {
+  groupId: string
+  port: number
+  active: number
+  ok: number
+  failed: number
+  applyError?: string
+  connections?: RelayConnectionStatus[]
+}
+
+export interface RelayConnectionStatus {
+  original: string
+  target: string
+  device: string
+  family: 'ipv4' | 'ipv6'
+}
+
+export interface RelayStatusRes {
+  running: boolean
+  active: number
+  ok: number
+  failed: number
+  groups?: RelayGroupStatus[]
 }
 
 // служебная группа-каскад (store.CascadeEntry); приходит внутри GroupView
@@ -65,12 +112,34 @@ export interface GroupView extends Group {
   interfaceTitle?: string
   // интерфейса группы нет в системе: трафик уходит в никуда (аудит 12.11)
   ifaceDead?: boolean
+  // запасной интерфейс группы удалён: основной живой, но фолбэк вести
+  // некуда
+  fallbackDead?: boolean
+  // включённая сирота: основной интерфейс мёртв и запасного нет -
+  // mawg выключил группу сам (свитчер orphanSweep)
+  orphan?: boolean
   // группа состоит в наборе (вкладка «Интерфейсы», «Наборы»): набор
   // переписывает интерфейс группы на своего участника раз в минуту
   bundle?: string
   // адресов, выученных sniq в этой группе (126-док): сами managed
   // subnet-правила в списке правил скрыты, виден только счётчик
   sniqCount?: number
+  // статус IPv6 текущего интерфейса группы: для групп с v6-целями
+  // привязки (ok / not_configured / no_route / unreachable / ...), для
+  // остальных - статус v6-пробы интерфейса. Чип «привязка
+  // деактивирована» - при включённом ipOverride с активными v6-целями и
+  // статусе без рабочего v6 (слово владельца 17.12.2026)
+  ipv6Status?: string
+  // привязка автоприостановлена автопилотом: текущий интерфейс без
+  // рабочего IPv6; при появлении v6 включится сама (слово владельца
+  // 19.12.2026)
+  bindingSuspended?: true
+  // чекер Telegram: в правилах группы есть адреса DC, она сама выбирает
+  // туннель среди кандидатов (набор или политика группы)
+  tg?: TGGroupView
+  // в правилах группы есть адреса DC: чекер ей предлагается (включён по
+  // умолчанию, tgCheck: 'off' выключает)
+  tgOffered?: true
 }
 
 // запись реестра «пул ↔ устройство через пул» (97-док): зеркало
@@ -103,6 +172,7 @@ export interface MtGroupsRes {
   backendFlavor?: string // семейство бэкенда MT: mawg-c | mawg-dev | upstream
   localOnlyCapable?: boolean // MT понимает localOnly (форк rev23+): «вся локалка» не захватывает роутера
   orderPriority?: boolean // порядок групп = приоритет (форк rev25+): верхняя выигрывает пересечения адресов
+  overrideCapable?: boolean // MT исполняет IP Override группы (форк rev27+): Native Relay, поле ipOverride
   // черновик записей (114-док): включён - каждое действие сразу пишется в MT
   autoSave?: boolean
   draft?: MtDraft // состояние черновика записей; бэкенд шлёт всегда объектом
@@ -225,6 +295,7 @@ export interface PoolSettings {
   tunName?: string
   source?: string
   probeHost?: string
+  probeV6?: ProbeConfig | null
   probeType?: string
   checkIntervalSec?: number
   failThreshold?: number
@@ -293,6 +364,7 @@ export interface ConfigView {
   coolForSec?: number
   conflict?: string
   awg?: string // plain | awg2 | awg3 - какие кнопки скачивания показывать
+  awgVer?: string // wg | awg2.0 | awg3.0 | awg3.1 - жёлтый чип у имени конфига
   addresses?: string[] // локальные v4+v6 конфига: перенумерация мультипула (120-док)
 }
 
@@ -558,6 +630,8 @@ export interface IfaceInfo {
   handshakeAgo: number
   probe?: ProbeConfig | null
   probeStatus?: string
+  probeV6?: ProbeConfig | null
+  probeV6Status?: string
   // итог пробы ПУЛА (managed-строки): те же данные, что в карточке пула
   probeOk?: boolean | null
   probeMs?: number
@@ -866,6 +940,37 @@ export interface BundleView {
   memberHealth?: Record<string, MemberHealth>
   // мёртвые ссылки набора: участник/группа, которых больше нет
   issues?: string[]
+  // чекер Telegram по группам набора с адресами DC
+  tg?: TGGroupView[]
+}
+
+// вердикт MTProto-пробы пары (адрес DC, туннель)
+export interface TGProbeResult {
+  addr: string
+  device: string
+  verdict: 'alive' | 'closed' | 'timeout' | 'error'
+  rttMs: number
+  note?: string
+  at: string
+}
+
+export interface TGMemberVerdict {
+  member: string
+  device: string
+  ok: boolean
+  // проба через этого участника ещё не шла
+  unknown?: boolean
+  results?: TGProbeResult[]
+}
+
+export interface TGGroupView {
+  groupId: string
+  name: string
+  device: string
+  alive: boolean
+  // причина последнего решения чекера
+  note?: string
+  members: TGMemberVerdict[]
 }
 
 // когда участник набора считается живым и гистерезис переключения (GET /mt/bundle-rules)

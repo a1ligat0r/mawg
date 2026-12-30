@@ -388,6 +388,16 @@ write_init_keenetic() {
 
 case "$1" in
   start)
+    # pidfile в персистентном /opt/var/run переживает ребут: попавший
+    # туда чужой pid заставляет start-stop-daemon молча не стартовать
+    p=$(cat /opt/var/run/mawg.pid 2>/dev/null)
+    if [ -n "$p" ] && ! grep -q mawg /proc/$p/cmdline 2>/dev/null; then
+      rm -f /opt/var/run/mawg.pid
+    fi
+    # каталог бэкапов бывает симлинком в RAM (/tmp чистится при загрузке):
+    # на висячем симлинке mkdir внутри mawg падает и он не стартует
+    t=$(readlink /opt/etc/mawg/backups 2>/dev/null)
+    [ -n "$t" ] && mkdir -p "$t"
     start-stop-daemon -S -b -m -p /opt/var/run/mawg.pid -x /opt/bin/mawg -- -base /opt/etc/mawg
     ;;
   stop)
@@ -507,7 +517,12 @@ if [ "$MODE" = install ]; then
             say "обновление до AmneziaWG 3.1 (репозиторий Slava-Shchipunov)"
             warn "заменяет kmod, после установки потребуется перезагрузка роутера"
             if ask "продолжить обновление AmneziaWG до 3.1"; then
-                do_fetch "https://raw.githubusercontent.com/2Grey/awg-openwrt/refs/heads/master/amneziawg-install.sh" "$TMP/awg.sh" \
+                # скрипт Slava-Shchipunov, не 2Grey: у 2Grey внутри wget с
+                # GNU-опцией -t, которой нет в busybox wget 1.37 (кейс
+                # пользователя 17.12: OpenWrt 25.12.6, "wget: unrecognized
+                # option: t"); -e -n у скрипта Slava те же (без вопросов,
+                # без настройки интерфейса)
+                do_fetch "https://raw.githubusercontent.com/Slava-Shchipunov/awg-openwrt/refs/heads/master/amneziawg-install.sh" "$TMP/awg.sh" \
                     && sh "$TMP/awg.sh" -e -n < /dev/null \
                     || warn "обновление AWG не удалось, смотрите вывод выше"
                 warn "перезагрузите роутер после установки"

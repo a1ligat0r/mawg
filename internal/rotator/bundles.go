@@ -1,6 +1,7 @@
 package rotator
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -181,9 +182,25 @@ func (e *Engine) BundleMemberStates(members []string) map[string]MemberState {
 // периодическом тике (раз в минуту): ручной запуск после правки набора не
 // должен засчитываться туннелю как лишняя проверка.
 func (e *Engine) checkBundles(tick bool) {
-	e.monitorMagitrickle()
 	bundles := e.store.Bundles()
-	if len(bundles) == 0 {
+	managed := e.tgManagedGroups()
+	plainOf := func(b store.Bundle) []string {
+		plain := make([]string, 0, len(b.Groups))
+		for _, id := range b.Groups {
+			if !managed[id] {
+				plain = append(plain, id)
+			}
+		}
+		return plain
+	}
+	// без обычных групп набор полностью ведётся чекером - замок не нужен
+	needLock := false
+	for _, b := range bundles {
+		if len(b.Members) > 0 && len(plainOf(b)) > 0 {
+			needLock = true
+		}
+	}
+	if !needLock {
 		return
 	}
 	e.actMu.Lock()
@@ -191,11 +208,12 @@ func (e *Engine) checkBundles(tick bool) {
 	slots, rules := e.bundleSlots(), e.healthRules()
 	live := map[string]bool{}
 	for _, b := range bundles {
-		if len(b.Members) == 0 || len(b.Groups) == 0 {
+		plain := plainOf(b)
+		if len(b.Members) == 0 || len(plain) == 0 {
 			continue
 		}
 		if sel := e.pickMember(b, slots, rules, tick, live); sel != "" {
-			e.switchBundle(b, sel)
+			e.switchBundle(b, plain, sel)
 		}
 	}
 	for key := range e.bundleTrust {
@@ -205,9 +223,12 @@ func (e *Engine) checkBundles(tick bool) {
 	}
 }
 
-// pickMember - первый доверенный по порядку; иначе текущий, пока не набрал
-// порог отказов; иначе первый живой - раз текущий мёртв, лучше хоть
-// какой-то туннель. Пусто - живых нет, группы не трогаем.
+// pickMember - порядок выбора: первый доверенный по порядку набора;
+// иначе текущий, пока не набрал порог отказов; иначе первый живой -
+// раз текущий мёртв, лучше хоть какой-то туннель. Порядок набора -
+// закон владельца (19.12.2026): v6-приоритет участников в наборах
+// отсутствует, привязкой управляет автопилот (bindingAutopilot).
+// Пусто - живых нет, группы не трогаем.
 func (e *Engine) pickMember(b store.Bundle, slots []platform.SlotInfo, rules healthRules, tick bool, live map[string]bool) string {
 	cur := e.store.BundleState(b.Name).Member
 	states := make([]MemberState, len(b.Members))
@@ -252,10 +273,62 @@ func (e *Engine) CheckBundlesNow() {
 	e.checkBundles(false)
 }
 
-func (e *Engine) switchBundle(b store.Bundle, device string) {
+// CheckBundlesSoon - та же проверка, но без ожидания: применение конфига
+// при ротации пула держит замок движка до минуты, и ручной запуск из панели
+// висел всё это время (прод 19.12: PUT набора 25-75с). Срабатывает, как
+// только замок освободится - так же, как ждал бы вызов с ожиданием.
+func (e *Engine) CheckBundlesSoon() {
+	e.tgWake()
+	go e.checkBundles(false)
+}
+
+// tgEvery - период чекера Telegram. Var: тесты ужимают.
+var tgEvery = time.Minute
+
+// setTGEvery - период чекера (тесты).
+func setTGEvery(d time.Duration) { tgEvery = d }
+
+// tgLoop - чекер Telegram в своей горутине. Раньше он ходил внутри домашки
+// основного цикла, а там же применяются ротации пулов (до минуты на
+// конфиг): проход чекера ждал их, и пауза между пробами доходила до 20
+// минут (прод 20.12). Пробы - без замка движка, перевод групп - под ним.
+func (e *Engine) tgLoop(ctx context.Context) {
+	// первый проход - сразу: иначе первый тик наборов приходит раньше,
+	// чем чекер записал свои группы, и набор уносит группу с адресами DC
+	// на первого генерически живого участника (прод 20.12, kinetic23)
+	e.tgPass(true)
+	close(e.tgFirst)
+	t := time.NewTicker(tgEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			e.tgPass(true)
+		case <-e.tgKick:
+			e.tgPass(false)
+		}
+	}
+}
+
+// tgPass - один проход чекера: пробы и решения.
+func (e *Engine) tgPass(tick bool) { e.checkTelegram(e.store.Bundles(), e.bundleSlots(), tick) }
+
+// tgWake - ручной запуск прохода чекера (правка набора из панели): решения
+// не принимает, только обновляет вердикты.
+func (e *Engine) tgWake() {
+	select {
+	case e.tgKick <- struct{}{}:
+	default:
+	}
+}
+
+// switchBundle переводит группы набора (кроме ведомых чекером) на участника.
+func (e *Engine) switchBundle(b store.Bundle, groupIDs []string, device string) {
 	if e.mt != nil {
 		inBundle := map[string]bool{}
-		for _, id := range b.Groups {
+		for _, id := range groupIDs {
 			inBundle[id] = true
 		}
 		var moved []string
@@ -270,7 +343,10 @@ func (e *Engine) switchBundle(b store.Bundle, device string) {
 			}
 			return changed
 		})
-		if err == nil && len(moved) > 0 {
+		if err != nil {
+			return
+		}
+		if len(moved) > 0 {
 			e.store.LogEvent("bundle:"+b.Name, "switch", "member -> "+device+", groups: "+fmt.Sprint(moved))
 		}
 	}

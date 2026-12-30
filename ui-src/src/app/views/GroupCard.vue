@@ -1,20 +1,23 @@
 <script setup lang="ts">
 // Карточка одной группы (тело v-for списка GroupsList): биндинги - из
 // контекста useGroupsList (provide/inject), имена прежние - из GroupsView.
-import { inject } from 'vue'
+import { computed, inject } from 'vue'
 import { UiBadge, UiButton, UiIcon, UiInput, UiSelect, UiSwitch } from '../../components/ui'
 import { useGroups } from '../../stores/groups'
 import { G } from '../glossary'
 import { useSecrets } from '../secrets'
 import type { GroupView } from '../../api/types'
 import {
-  degradedText, disabledRulesCount, enabledRulesCount, groupHasDup,
-  groupMatchCount, hlSegs, isDeviceGroup, POLICY_SHORT, RULE_HINTS,
-  RULE_PLACEHOLDERS, RULE_TYPES, ruleTypeOptions, srcBadge, warnTitle,
+  BINDING_BROKEN_HINT, BINDING_BROKEN_TEXT,
+  bindingBroken, degradedText, disabledRulesCount, enabledRulesCount, groupHasDup,
+  groupMatchCount, hlSegs, isDeviceGroup, overrideChip, POLICY_SHORT, RULE_HINTS,
+  RULE_PLACEHOLDERS, RULE_TYPES, ruleTypeOptions, srcBadge, tgChip, warnTitle,
 } from './groupsLogic'
 import { GROUPS_LIST } from './groupsRules'
 
-defineProps<{ g: GroupView }>()
+const props = defineProps<{ g: GroupView }>()
+// чип привязки IP: счётчики из ipOverride группы (payload mt/groups)
+const ovrChip = computed(() => overrideChip(props.g))
 
 // приватный режим: в правилах скрываются только адреса из конфигов
 // (hosts каскадов), домены и чужие подсети видны (слово владельца)
@@ -27,7 +30,7 @@ const {
   devPoolOf, goPool, run, ruleRows, onDetToggle,
   er, editRule, saveRule, cancelRule,
   nrType, nrValue, nrBusy, nrTypeOf, addRule,
-  openImport, copyRules, delGroup, bulkBusy, bulkRules, hideOffRulesFlag, editGroup,
+  openImport, copyRules, delGroup, bulkBusy, bulkRules, hideOffRulesFlag, editGroup, openOverride,
 } = inject(GROUPS_LIST)!;
 </script>
 
@@ -35,7 +38,7 @@ const {
   <div
     :data-gid="g.id"
     class="mtgroup"
-    :class="{ block: g.interface === 'blackhole', dragging: dragCtx?.scope === 'groups' && dragCtx?.id === g.id, draftmark: state.draft.groupIds?.includes(g.id) }"
+    :class="{ block: g.interface === 'blackhole', dragging: dragCtx?.scope === 'groups' && dragCtx?.id === g.id, draftmark: state.draft.groupIds?.includes(g.id), orphan: !!(g.orphan || (g.ifaceDead && g.enable)) }"
     :style="{ '--gcol': g.color || '#4a9eff' }"
     :draggable="isDragRow('groups', g.id)"
     @dragstart="onDragStart($event, 'groups', g.id)"
@@ -140,8 +143,14 @@ const {
         <UiBadge
           v-if="g.ifaceDead"
           variant="err"
-          text="интерфейс не найден"
-          tooltip="этого интерфейса нет в системе (пул удалён, чужой туннель исчез или имя вписано вручную): правила группы не работают. Перевыберите интерфейс в настройках группы"
+          :text="g.orphan ? 'сирота - выключена автоматически' : 'интерфейс не найден'"
+          tooltip="этого интерфейса нет в системе (пул удалён, чужой туннель исчез или имя вписано вручную): правила группы не работают. mawg выключает такие группы-сироты сам. Перевыберите интерфейс и включите группу"
+        />
+        <UiBadge
+          v-if="g.fallbackDead"
+          variant="warn"
+          text="запасной не найден"
+          tooltip="запасной интерфейс группы (политика на случай отказа основного) удалён: фолбэк вести некуда. Выберите другой запасной в настройках группы"
         />
         <span
           v-if="g.interfaceTitle"
@@ -161,6 +170,23 @@ const {
         class="muted rcount"
         title="адресов, выученных SNI-помощником и добавленных в группу синком (до 256, живут сутки после последнего замечания)"
       >sniq: {{ g.sniqCount }}</span>
+      <!-- чип привязки IP (слово владельца 17.12.2026): правила подмены
+           адреса назначения видны на карточке сразу, ховор поясняет -->
+      <UiBadge
+        v-if="ovrChip"
+        icon="link"
+        :text="ovrChip.text"
+        :variant="ovrChip.variant"
+        :tooltip="ovrChip.tooltip"
+      />
+      <!-- привязка деактивирована: текущий интерфейс без рабочего IPv6,
+           v6-цели привязки умирают (слово владельца 17.12.2026) -->
+      <UiBadge
+        v-if="bindingBroken(g)"
+        :text="BINDING_BROKEN_TEXT"
+        variant="warn"
+        :tooltip="BINDING_BROKEN_HINT + '. Переключите группу на интерфейс с рабочим IPv6'"
+      />
       <span class="sp" />
       <!-- импорт/копирование правил группы - иконки в шапке (слово
            владельца 2026-10-14: из ряда правил убрать, svg даст позже) -->
@@ -177,6 +203,17 @@ const {
         @click="copyRules(g)"
       >
         <UiIcon name="copy" />
+      </UiButton>
+      <!-- «Привязка IP» отдельным окном (слово владельца 16.12.2026):
+           видимость как у прежней секции в настройках группы - rev27+,
+           не каскад и не блокировка -->
+      <UiButton
+        v-if="state.overrideCapable && !g.cascade && g.interface !== 'blackhole'"
+        variant="icon"
+        tooltip="привязка IP: подмена адреса назначения (отдельное окно)"
+        @click="openOverride(g)"
+      >
+        <UiIcon name="link" />
       </UiButton>
       <UiSwitch
         :model-value="g.enable"
@@ -203,6 +240,15 @@ const {
         class="deg muted"
       >
         {{ degradedText(g) }}
+      </div>
+      <!-- чекер Telegram: группа с адресами DC сама выбирает туннель -->
+      <div
+        v-if="tgChip(g)"
+        class="deg tgchip"
+        :class="tgChip(g)!.ok ? 'tgok' : 'tgerr'"
+        :title="tgChip(g)!.tip"
+      >
+        {{ tgChip(g)!.text }}
       </div>
     </div>
     <details
@@ -413,6 +459,11 @@ const {
 </template>
 
 <style scoped>
+.mtgroup.orphan {
+  border-color: var(--err);
+  box-shadow: 0 0 0 1px var(--err) inset;
+}
+
 .mtgroup {
   border: 1px solid var(--border);
   border-left: 3px solid var(--gcol);
@@ -420,6 +471,16 @@ const {
   padding: 8px 10px;
   margin-bottom: 8px;
   background: var(--bg-panel, transparent);
+}
+
+.tgchip {
+  cursor: help;
+}
+.tgok {
+  color: var(--ok);
+}
+.tgerr {
+  color: var(--err);
 }
 .mtgroup.block {
   border-left-color: var(--err);

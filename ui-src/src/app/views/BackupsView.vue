@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { UiBadge, UiButton, UiCheckbox, UiCard, UiHelp, UiHint, UiInput, UiSelect, type UiSelectOption, UiSwitch, UiTextarea } from '../../components/ui'
+import { UiBadge, UiButton, UiCheckbox, UiCard, UiHelp, UiHint, UiIcon, UiInput, UiSelect, type UiSelectOption, UiSwitch, UiTextarea } from '../../components/ui'
 import { useGroups } from '../../stores/groups'
 import { useConfirm } from '../../stores/confirm'
 import { useToast } from '../../stores/toast'
@@ -15,7 +15,7 @@ import {
 // диалога в разделе групп раскрытым видом); ниже - перенос групп файлом:
 // выгрузка на ПК и импорт с выбором, без модалок.
 
-const { state, loadBackups, loadBackupKeep, saveBackupKeep, createBackup, restoreBackup, importGroups, setPolicy, start, stop } = useGroups();
+const { state, loadBackups, loadBackupKeep, saveBackupKeep, createBackup, restoreBackup, deleteBackup, uploadBackup, importGroups, setPolicy, start, stop } = useGroups();
 const { push } = useToast();
 const { confirm } = useConfirm();
 
@@ -98,6 +98,42 @@ async function backupNow(): Promise<void> {
   try {
     await createBackup();
     push('Полный бэкап сохранён: настройки панели, правила и конфиг MT');
+  } catch (e) {
+    push(e instanceof Error ? e.message : String(e), true);
+  }
+  backupBusy.value = '';
+}
+
+// заливка файла бэкапа с ПК на роутер: копия есть на ПК, а на роутере
+// стёрлась (переезд, чистка) - без неё восстановить было нечем
+const upEl = ref<HTMLInputElement | null>(null);
+const upBusy = ref(false);
+async function onUploadFile(e: Event): Promise<void> {
+  const el = e.target as HTMLInputElement;
+  const f = el.files && el.files[0];
+  el.value = ''; // повторный выбор того же файла тоже читается
+  if (!f) return;
+  upBusy.value = true;
+  try {
+    await uploadBackup(f);
+    push('Бэкап загружен на роутер: ' + f.name);
+  } catch (err) {
+    push(err instanceof Error ? err.message : String(err), true);
+  }
+  upBusy.value = false;
+}
+
+async function removeBackup(b: BackupInfo): Promise<void> {
+  const ok = await confirm({
+    title: 'Удаление бэкапа',
+    text: `Удалить ${b.name} с роутера?`,
+    okLabel: 'Удалить',
+  });
+  if (!ok) return;
+  backupBusy.value = 'del-' + b.name;
+  try {
+    await deleteBackup(b.name);
+    push('Бэкап удалён: ' + b.name);
   } catch (e) {
     push(e instanceof Error ? e.message : String(e), true);
   }
@@ -232,7 +268,9 @@ async function impGo(): Promise<void> {
         try {
           // mtSetPolicy заменяет политику ЦЕЛИКОМ (GOTCHAS) - шлются все
           // пять полей; у свежей группы onDead/iface пустые
-          await setPolicy(g.id, { onDead: '', iface: '', sourcesMode: srcMode, sources: srcList, sourcesRouter: srcRouter });
+          // tgCheck не шлём: восстановление источников не должно молча
+          // включать обратно выключенный пользователем чекер Telegram
+          await setPolicy(g.id, { onDead: '', iface: '', sourcesMode: srcMode, sources: srcList, sourcesRouter: srcRouter, tgCheck: g.policy?.tgCheck });
           okN++;
         } catch (e) {
           failed.push(`${g.name} (${e instanceof Error ? e.message : String(e)})`);
@@ -271,6 +309,20 @@ async function impGo(): Promise<void> {
       >
         создать бэкап сейчас
       </UiButton>
+      <UiButton
+        :busy="upBusy"
+        tooltip="залить файл бэкапа с ПК на роутер: mawg-full-*.tar.gz, mt-shadow-* или mt-config-*"
+        @click="upEl?.click()"
+      >
+        загрузить с ПК
+      </UiButton>
+      <input
+        ref="upEl"
+        type="file"
+        accept=".tar.gz,.conf.gz,.conf"
+        hidden
+        @change="onUploadFile"
+      >
       <span class="sp" />
       <!-- инлайн-ряд как в DNS-настройках: голый инпут в рост кнопки,
            подпись обычным текстом - поле с label сверху распирало строку -->
@@ -314,6 +366,15 @@ async function impGo(): Promise<void> {
         @click="restore(b)"
       >
         восстановить
+      </UiButton>
+      <UiButton
+        variant="icon"
+        danger-icon
+        :busy="backupBusy === 'del-' + b.name"
+        tooltip="удалить копию с роутера"
+        @click="removeBackup(b)"
+      >
+        <UiIcon name="trash" />
       </UiButton>
     </div>
   </UiCard>

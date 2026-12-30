@@ -6,6 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"mawg/internal/store"
+	"mawg/internal/wgconf"
 )
 
 const versionOut = `
@@ -156,5 +159,237 @@ func TestLanSegments(t *testing.T) {
 	}
 	if out[1].CIDR != "192.168.3.0/24" || out[1].Iface != "Bridge0" || out[1].Title != "Домашняя сеть" {
 		t.Fatalf("домашний: %+v", out[1])
+	}
+}
+
+// TestAddressStepsDualStack - NDM-команды адресов слота: IPv4-only
+// (прежнее поведение), dual-stack (v6 добавляется после v4, префиксы
+// проставляются), v6 с собственным префиксом - как есть.
+func TestAddressStepsDualStack(t *testing.T) {
+	v4only := addressSteps("Wireguard3", wgconf.Config{Addresses: []string{"172.16.0.2"}})
+	if len(v4only) != 3 || v4only[1] != "interface Wireguard3 ip address 172.16.0.2/32" || v4only[2] != "interface Wireguard3 no ipv6 address" {
+		t.Fatalf("IPv4-only шаги: %v", v4only)
+	}
+	dual := addressSteps("Wireguard3", wgconf.Config{Addresses: []string{"172.16.0.2/32", "2606:4700:110:8b74::1"}})
+	want := []string{
+		"interface Wireguard3 no ip address",
+		"interface Wireguard3 ip address 172.16.0.2/32",
+		"interface Wireguard3 no ipv6 address",
+		"interface Wireguard3 ipv6 address 2606:4700:110:8b74::1/128",
+	}
+	if strings.Join(dual, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("dual-stack шаги:\nполучено: %v\nожидалось: %v", dual, want)
+	}
+	pfx := addressSteps("Wireguard9", wgconf.Config{Addresses: []string{"2001:db8::1/64"}})
+	if len(pfx) != 2 || pfx[1] != "interface Wireguard9 ipv6 address 2001:db8::1/64" {
+		t.Fatalf("v6 с префиксом: %v", pfx)
+	}
+}
+
+func TestAllowedIPStepsClearsStaleIPv6(t *testing.T) {
+	peer := "interface Wireguard3 wireguard peer PUB"
+	got := allowedIPSteps(peer, []string{"0.0.0.0/0", "2001:db8::/32", "2001:db8:1::/48"})
+	want := []string{
+		peer + " no allow-ips ::/0",
+		peer + " allow-ips 2001:db8::/32",
+		peer + " allow-ips 2001:db8:1::/48",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("allowed IP steps = %v, want %v", got, want)
+	}
+	got = allowedIPSteps(peer, []string{"0.0.0.0/0"})
+	if len(got) != 1 || got[0] != peer+" no allow-ips ::/0" {
+		t.Fatalf("IPv4-only update must clear stale IPv6 route: %v", got)
+	}
+}
+
+func TestApplyReplacesExistingPeerToClearStaleAllowedIPs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"Wireguard0","wireguard":{"peer":[{"public-key":"PUB"}]}}`))
+	}))
+	defer server.Close()
+	oldBase := rciBase
+	rciBase = server.URL
+	t.Cleanup(func() { rciBase = oldBase })
+	var commands []string
+	b := &Backend{ndmcFn: func(command string) (string, error) {
+		commands = append(commands, command)
+		return "", nil
+	}}
+	err := b.Apply(store.Pool{
+		Name: "test",
+		Settings: store.PoolSettings{KeeneticSlot: "Wireguard0"},
+	}, wgconf.Config{
+		PrivateKey: "PRIVATE",
+		Peer: wgconf.Peer{PublicKey: "PUB", EndpointHost: "192.0.2.1", EndpointPort: 51820},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "interface Wireguard0 no wireguard peer PUB"
+	for _, command := range commands {
+		if command == want {
+			return
+		}
+	}
+	t.Fatalf("Apply did not remove the existing peer before re-adding it; commands: %v", commands)
+}
+
+// precondition выката rev27+ на Кинетик (слово владельца): ndm не строит
+// ядровых маршрутов из allow-ips, без пина v6-проба врала «unreachable»
+func TestApplyPinsIPv6ProbeRoute(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"Wireguard0","wireguard":{"peer":[]}}`))
+	}))
+	defer server.Close()
+	oldBase := rciBase
+	rciBase = server.URL
+	t.Cleanup(func() { rciBase = oldBase })
+	var pins [][]string
+	b := &Backend{
+		ndmcFn: func(string) (string, error) { return "", nil },
+		ipRun: func(args ...string) (string, error) {
+			pins = append(pins, args)
+			return "", nil
+		},
+	}
+	err := b.Apply(store.Pool{
+		Name: "test",
+		Settings: store.PoolSettings{
+			KeeneticSlot: "Wireguard0",
+			ProbeV6:      &store.ProbeConfig{Type: store.ProbeTypeICMP, Target: "2001:4860:4860::8844"},
+		},
+	}, wgconf.Config{
+		PrivateKey: "PRIVATE",
+		Addresses:  []string{"10.2.0.3/32", "fd00::1/128"},
+		Peer:       wgconf.Peer{PublicKey: "PUB", EndpointHost: "192.0.2.1", EndpointPort: 51820},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pins) != 1 || strings.Join(pins[0], " ") != "ip -6 route replace 2001:4860:4860::8844 dev nwg0" {
+		t.Fatalf("v6 probe pin missing or wrong: %v", pins)
+	}
+}
+
+func TestApplySkipsIPv6PinWithoutV6Targets(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"Wireguard0","wireguard":{"peer":[]}}`))
+	}))
+	defer server.Close()
+	oldBase := rciBase
+	rciBase = server.URL
+	t.Cleanup(func() { rciBase = oldBase })
+	var pins [][]string
+	b := &Backend{
+		ndmcFn: func(string) (string, error) { return "", nil },
+		ipRun: func(args ...string) (string, error) {
+			pins = append(pins, args)
+			return "", nil
+		},
+	}
+	err := b.Apply(store.Pool{
+		Name:     "test",
+		Settings: store.PoolSettings{KeeneticSlot: "Wireguard0"},
+	}, wgconf.Config{
+		PrivateKey: "PRIVATE",
+		Addresses:  []string{"10.2.0.3/32"},
+		Peer:       wgconf.Peer{PublicKey: "PUB", EndpointHost: "192.0.2.1", EndpointPort: 51820},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pins) != 0 {
+		t.Fatalf("v4-only config must not pin v6 routes: %v", pins)
+	}
+}
+
+// прод-Кинетик 17.12: ndm отвечает argument parse error на очистку
+// устаревшего ::/0 - Apply обязан продолжить и дойти до save
+func TestApplyToleratesStaleV6ClearRejection(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"Wireguard0","wireguard":{"peer":[]}}`))
+	}))
+	defer server.Close()
+	oldBase := rciBase
+	rciBase = server.URL
+	t.Cleanup(func() { rciBase = oldBase })
+	var commands []string
+	b := &Backend{ndmcFn: func(command string) (string, error) {
+		commands = append(commands, command)
+		if strings.HasSuffix(command, "no allow-ips ::/0") {
+			return command, errors.New(`argument parse error.`)
+		}
+		return "", nil
+	}}
+	err := b.Apply(store.Pool{
+		Name:     "test",
+		Settings: store.PoolSettings{KeeneticSlot: "Wireguard0"},
+	}, wgconf.Config{
+		PrivateKey: "PRIVATE",
+		Peer:       wgconf.Peer{PublicKey: "PUB", EndpointHost: "192.0.2.1", EndpointPort: 51820},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commands) == 0 || commands[len(commands)-1] != "system configuration save" {
+		t.Fatalf("apply aborted on stale ::/0 clear rejection; commands: %v", commands)
+	}
+}
+
+func TestApplyFailsClosedWhenExistingPeerStateCannotBeRead(t *testing.T) {	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	oldBase := rciBase
+	rciBase = server.URL
+	t.Cleanup(func() { rciBase = oldBase })
+	var commands []string
+	b := &Backend{ndmcFn: func(command string) (string, error) {
+		commands = append(commands, command)
+		return "", errors.New("state unavailable")
+	}}
+	err := b.Apply(store.Pool{
+		Name: "test",
+		Settings: store.PoolSettings{KeeneticSlot: "Wireguard0"},
+	}, wgconf.Config{
+		PrivateKey: "PRIVATE",
+		Peer: wgconf.Peer{PublicKey: "PUB", EndpointHost: "192.0.2.1", EndpointPort: 51820},
+	})
+	if err == nil {
+		t.Fatal("Apply continued without reading the existing peer state")
+	}
+	if len(commands) != 1 || commands[0] != "show interface Wireguard0" {
+		t.Fatalf("Apply attempted configuration without a readable current state: %v", commands)
+	}
+}
+
+// TestRciPing - 200 проходит, 401 с телом ndm отдаётся как ошибка
+// (прошивки 5.2+ без токена, NDM-4515)
+func TestRciPing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rci/show/version" {
+			w.WriteHeader(404)
+			return
+		}
+		if r.Header.Get("X-NDMA-TKN") == "" {
+			w.WriteHeader(401)
+			w.Write([]byte(`{"error":{"code":"4515","message":"authentication failed"}}`))
+			return
+		}
+		w.Write([]byte(`{"Version":{"release":"5.2"}}`))
+	}))
+	defer srv.Close()
+	oldBase := rciBase
+	rciBase = srv.URL
+	defer func() { rciBase = oldBase }()
+
+	b := New()
+	if err := b.RciPing(); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("ping без токена: %v, ожидали 401", err)
+	}
+	b.SetTokenProvider(func() string { return "tkn" })
+	if err := b.RciPing(); err != nil {
+		t.Fatalf("ping с токеном: %v", err)
 	}
 }

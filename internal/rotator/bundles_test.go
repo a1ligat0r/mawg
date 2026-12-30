@@ -5,9 +5,11 @@ package rotator
 // после каждого кулдауна переприменяется и забирает группы набора.
 
 import (
+	
 	"testing"
 	"time"
 
+	"mawg/internal/magitrickle"
 	"mawg/internal/platform"
 	"mawg/internal/platform/fake"
 	"mawg/internal/store"
@@ -337,5 +339,98 @@ func TestBundleForeignTunnelTrustHysteresis(t *testing.T) {
 	e.checkBundles(true)
 	if state() != "tun9" {
 		t.Fatalf("три ок подряд - возврат на tun9: %s", state())
+	}
+}
+
+func TestBundleMovesIPv6GroupToFirstHealthyMember(t *testing.T) {
+	// порядок набора - закон владельца (19.12.2026): v6-готовность
+	// участников не влияет на перевод; первый здоровый забирает группы,
+	// привязкой управляет автопилот
+	mt, mtURL := newGroupsMT(t, magitrickle.Group{
+		ID: "g1", Name: "ipv6", Interface: "nwg7", Enable: true,
+		IpOverride: &magitrickle.GroupOverride{Enabled: true, Rules: []magitrickle.OverrideRule{{
+			Sources: []string{"149.154.175.100/32"}, Target: "2001:4860:4860::8888",
+		}}},
+	})
+	c := newBundleCase(t, func(fb *fake.Fake) platform.Backend { return fb })
+	c.e = newEngine(c.st, c.fb, c.cl, mtURL)
+	c.confirm("primary")
+	c.confirm("backup")
+	c.e.CheckBundlesNow()
+	if got := mt.group("g1").Interface; got != "nwg7" {
+		t.Fatalf("первый здоровый участник должен держать группы: %q", got)
+	}
+	c.fb.SetProbe("primary", false)
+	for i := 0; i < 3; i++ {
+		c.checkPool("primary")
+	}
+	c.e.CheckBundlesNow()
+	if got := mt.group("g1").Interface; got != "nwg5" {
+		t.Fatalf("отказ первичного не перевёл группы на backup: %q", got)
+	}
+}
+
+func TestBundleOrderWinsOverV6Readiness(t *testing.T) {
+	// порядок набора - закон владельца (19.12.2026): v6-готовность
+	// участника не влияет на выбор, первый доверенный здоровый в порядке
+	// набора забирает группы; привязкой управляет автопилот
+	mt, mtURL := newGroupsMT(t, magitrickle.Group{
+		ID: "g1", Name: "ipv6", Interface: "nwg7", Enable: true,
+		IpOverride: &magitrickle.GroupOverride{Enabled: true, Rules: []magitrickle.OverrideRule{{
+			Sources: []string{"149.154.175.100/32"}, Target: "2001:4860:4860::8888",
+		}}},
+	})
+	c := newBundleCase(t, func(fb *fake.Fake) platform.Backend { return fb })
+	c.e = newEngine(c.st, c.fb, c.cl, mtURL)
+	c.confirm("primary")
+	c.confirm("backup")
+	// запасной v6-готов, приоритетный нет - выбор всё равно по порядку
+	bp, ok := c.st.Pool("backup")
+	if !ok {
+		t.Fatal("нет пула backup")
+	}
+	bp.Settings.ProbeV6 = &store.ProbeConfig{Type: store.ProbeTypeICMP, Target: "2001:4860:4860::8844"}
+	if err := c.st.UpdatePool(bp.Name, bp.Settings); err != nil {
+		t.Fatal(err)
+	}
+	c.fb.DeviceProbe["nwg5"] = fake.DevProbe{OK: true, RTTms: 30}
+	c.fb.IPv6RoutesOverride = platform.ParseIPv6Routes("2001:4860::/32 dev nwg5")
+	c.fb.TunnelsOverride = []platform.SlotInfo{{Device: "nwg5", LinkUp: true}}
+	c.e.invalidateIPv6Routes()
+	c.e.refreshPoolProbeV6(bp)
+	deadline := time.Now().Add(2 * time.Second)
+	for c.e.ipv6GroupStatus("nwg5", mt.group("g1")) != IPv6StatusOK && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	bundle := c.st.Bundles()[0]
+
+	if sel := c.e.pickMember(bundle, c.e.bundleSlots(), c.e.healthRules(), false, map[string]bool{}); sel != "nwg7" {
+		t.Fatalf("первый здоровый по порядку должен выиграть независимо от v6: %q", sel)
+	}
+}
+
+// Прод 21.12, 13:20: марафон проб чекера (23 цели x 4с x кандидаты, v6 по
+// 5с) держал tgMu минутами, и чётный тик домашки стоял в tgManagedGroups
+// всю дорогу - журнал пустел на пять минут, ротации и политики замирали.
+// Кэш последнего прохода чекера не стоит блокировки движка: чтение обязано
+// обходиться без ожидания замка.
+func TestCheckBundlesDoesNotWaitTgMu(t *testing.T) {
+	st, fb, cl := setup(t, store.FallbackDirect)
+	e := newEngine(st.Store, fb, cl, "")
+	oldWait := tgStartupWait
+	tgStartupWait = 0
+	t.Cleanup(func() { tgStartupWait = oldWait })
+
+	e.tgMu.Lock()
+	t.Cleanup(e.tgMu.Unlock)
+	done := make(chan struct{})
+	go func() {
+		e.checkBundles(true)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("checkBundles стоит за tgMu марафона чекера - движок заморожен")
 	}
 }

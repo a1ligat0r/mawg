@@ -45,6 +45,9 @@ const policyIface = ref('');
 const srcMode = ref<'' | 'all' | 'all+router' | 'list'>('all');
 const srcList = ref('');
 const srcRouter = ref(false);
+// галка стоит = чекер включён (по умолчанию); в политике хранится обратное:
+// tgCheck "off" только когда выключен
+const tgCheck = ref(true);
 const busy = ref(false);
 
 const isCascade = computed(() => !!props.group?.cascade);
@@ -52,6 +55,8 @@ const isCascade = computed(() => !!props.group?.cascade);
 // правки маршрута здесь он перезапишет в течение минуты
 const inBundle = computed(() => !!props.group?.bundle);
 const isBlock = computed(() => iface.value === 'blackhole');
+// IP Override убран из настроек группы (слово владельца 16.12.2026):
+// «Привязка IP» - отдельное окно с кнопки в строке группы
 const srcSupported = computed(() => state.sourcesCapable);
 const srcHints = computed(() => srcModeHints(state.localOnlyCapable));
 const srcVisible = computed(() => !isCascade.value && srcSupported.value);
@@ -114,6 +119,7 @@ watch(open, (v) => {
   srcMode.value = srcModeInitial(g);
   srcList.value = srcListInitial(g);
   srcRouter.value = !!pol.sourcesRouter;
+  tgCheck.value = pol.tgCheck !== 'off';
   if (!srcSupported.value && !isCascade.value) srcMode.value = 'all';
   if (srcVisible.value) void lan.refresh();
 });
@@ -140,6 +146,7 @@ async function save(): Promise<void> {
       sourcesMode: mode,
       sources,
       sourcesRouter: router,
+      ...(!tgCheck.value ? { tgCheck: 'off' as const } : {}),
     };
     await updateGroup(g.id, { name: nm, color: color.value, interface: iface.value });
     await setPolicy(g.id, policy);
@@ -173,7 +180,7 @@ async function save(): Promise<void> {
     >
       <span class="bicon"><UiIcon name="warn" /></span>
       <span class="btext">
-        Маршрут группы управляется набором «{{ props.group?.bundle }}»: набор держит группу на первом здоровом участнике и раз в минуту перезапишет выбор, сделанный здесь. Чтобы настроить маршрут в этом диалоге - уберите группу из набора.
+        Маршрут группы управляется набором «{{ props.group?.bundle }}»{{ tgCheck ? ' и чекером Telegram' : '' }}: {{ tgCheck ? 'чекер держит группу на участнике, через который отвечают дата-центры Telegram, и раз в минуту перезапишет выбор, сделанный здесь' : 'набор держит группу на первом здоровом участнике и раз в минуту перезапишет выбор, сделанный здесь' }}. Чтобы настроить маршрут в этом диалоге - уберите группу из набора.
         <a
           role="button"
           tabindex="0"
@@ -235,6 +242,13 @@ async function save(): Promise<void> {
       text="Подключённый MagiTrickle не поддерживает источники (нужен форк 0.8.2-rev3+). Обновите его - режимы появятся здесь."
     />
 
+    <UiSwitch
+      v-if="props.group?.tgOffered"
+      v-model="tgCheck"
+      label="Чекер Telegram"
+      :hint="tgCheck ? 'Дата-центры Telegram проверяются прикладным запросом через туннель: при отказе группа уходит на запасной и возвращается сама' : 'Выключен: дата-центры Telegram не проверяются, туннель выбирают набор или политика группы'"
+    />
+
     <template v-if="!isBlock">
       <UiSelect
         v-model="onDead"
@@ -260,6 +274,7 @@ async function save(): Promise<void> {
       v-else
       text="Блокировка (blackhole): трафик группы отбрасывается - ни в туннель, ни напрямую. Политика на случай пропажи канала не применяется."
     />
+
     <template #footer>
       <UiButton @click="open = false">
         Отмена

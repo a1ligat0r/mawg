@@ -15,6 +15,7 @@ import (
 
 	"mawg/internal/cascade"
 	"mawg/internal/magitrickle"
+	"mawg/internal/rotator"
 	"mawg/internal/store"
 )
 
@@ -157,9 +158,11 @@ func (s *Server) mtDuplicates(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) mtGetGroups(w http.ResponseWriter, r *http.Request) {
 	// активный черновик (114-док) отдаётся вместо снапшота: панель видит
-	// правки до применения; MT не дёргаем - правки живут локально
+	// правки до применения; MT не дёргаем - правки живут локально.
+	// Интерфейсы наборных групп и ipOverride всех групп берутся из
+	// рантайма: они движково-владельческие (draftRuntimeOwned)
 	if groups, active := s.draftRead(); active {
-		s.mtGroupsView(w, r, groups, s.mtInterfaceTitles())
+		s.mtGroupsView(w, r, s.draftRuntimeOwned(groups), s.mtInterfaceTitles())
 		return
 	}
 	groups, titles, err := s.mtSnapshotCached()
@@ -207,14 +210,39 @@ func (s *Server) mtGroupsView(w http.ResponseWriter, r *http.Request, groups []m
 		// ссылок, кейс владельца 12.11: dns-tunnel смотрел на имя пула,
 		// а не устройства)
 		IfaceDead bool `json:"ifaceDead,omitempty"`
+		// FallbackDead - запасной интерфейс (политика "переключить на
+		// запасной") удалён: основной живой, группа ходит, но фолбэк
+		// вести некуда - панель предупреждает жёлтым
+		FallbackDead bool `json:"fallbackDead,omitempty"`
+		// Orphan - включённая сирота: основной интерфейс мёртв и
+		// запасного нет - orphanSweep такую группу выключает сам
+		Orphan bool `json:"orphan,omitempty"`
 		// SniqCount - сколько адресов в группе ведёт синк sniq (126-док):
 		// сами managed subnet-правила из редактируемого списка скрыты
 		SniqCount int `json:"sniqCount,omitempty"`
+		// Ipv6Status - статус IPv6 текущего интерфейса группы: для групп с
+		// v6-целями привязки (ok / not_configured / no_route / unreachable
+		// / ...), для остальных - статус v6-пробы интерфейса. Чип
+		// «привязка деактивирована» панель показывает при включённом
+		// ipOverride с активными v6-целями и статусе без рабочего v6
+		// (слово владельца 17.12.2026)
+		Ipv6Status string `json:"ipv6Status,omitempty"`
+		// BindingSuspended - привязка автоприостановлена автопилотом:
+		// текущий интерфейс без рабочего IPv6, вернётся v6 - включится
+		// сама (слово владельца 19.12.2026)
+		BindingSuspended bool `json:"bindingSuspended,omitempty"`
+		// Tg - чекер Telegram: группа с адресами DC сама выбирает туннель
+		Tg *rotator.TGGroupView `json:"tg,omitempty"`
+		// TgOffered - в правилах группы есть адреса DC: чекер ей предлагается
+		// (включён по умолчанию; выключен - policy.tgCheck == "off")
+		TgOffered bool `json:"tgOffered,omitempty"`
 	}
+	tg := s.tgViews(groups)
 	policies := map[string]store.GroupPolicy{}
 	for id, p := range s.store.GroupPoliciesAll() {
 		policies[id] = p
 	}
+	bindingSuspended := s.store.BindingSuspended()
 	cascades := map[string]store.CascadeEntry{}
 	for _, c := range s.store.Cascades() {
 		cascades[c.Group] = c
@@ -226,7 +254,7 @@ func (s *Server) mtGroupsView(w http.ResponseWriter, r *http.Request, groups []m
 		}
 	}
 	degraded := s.store.DegradedGroups()
-	known := s.knownDevices()
+	broken := s.brokenIfaces(groups, policies)
 	out := make([]groupView, 0, len(groups))
 	seen := map[string]bool{}
 	for _, g := range groups {
@@ -247,10 +275,14 @@ func (s *Server) mtGroupsView(w http.ResponseWriter, r *http.Request, groups []m
 		if t, ok := titles[g.Interface]; ok && t != g.Interface {
 			gv.InterfaceTitle = t
 		}
-		gv.IfaceDead = g.Interface != "" && !known[g.Interface]
+		gv.IfaceDead = broken[g.Interface]
 		if p, ok := policies[g.ID]; ok {
 			gv.Policy = &p
+			if p.OnDead == store.PolicyIface && broken[p.Iface] {
+				gv.FallbackDead = true
+			}
 		}
+		gv.Orphan = g.Enable && groupIfacesDead(g, fallbackIfaceOf(g, policies), broken)
 		if c, ok := cascades[g.ID]; ok {
 			gv.Cascade = &c
 		}
@@ -260,6 +292,16 @@ func (s *Server) mtGroupsView(w http.ResponseWriter, r *http.Request, groups []m
 		if d, ok := degraded[g.ID]; ok {
 			gv.Degraded = d.Mode
 		}
+		if s.engine != nil {
+			gv.Ipv6Status = s.engine.IPv6GroupStatus(g)
+		} else {
+			gv.Ipv6Status = rotator.IPv6StatusUnknown
+		}
+		gv.BindingSuspended = bindingSuspended[g.ID]
+		if t, ok := tg[g.ID]; ok {
+			gv.Tg = &t
+		}
+		gv.TgOffered = rotator.TGOffered(g)
 		seen[g.Interface] = true
 		out = append(out, gv)
 	}
@@ -271,7 +313,7 @@ func (s *Server) mtGroupsView(w http.ResponseWriter, r *http.Request, groups []m
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"available": true, "groups": out, "glitchy": s.store.MTGlitchy(), "wrapper": wrapper,
 		"sources": s.mtSourcesCapable(r.Context()), "backendFlavor": flavor, "localOnlyCapable": s.mtLocalOnlyCapable(r.Context()),
-		"orderPriority": s.mtOrderPriorityCapable(r.Context()),
+		"orderPriority": s.mtOrderPriorityCapable(r.Context()), "overrideCapable": s.mtOverrideCapable(r.Context()),
 		"autoSave": s.autoSaveOn(), "draft": s.draftStatus()})
 }
 
@@ -691,57 +733,7 @@ func (s *Server) mtToggleGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 	id := r.PathValue("id")
-	if c := s.casc(); c != nil {
-		if _, isCasc := s.store.CascadeByGroup(id); isCasc {
-			if err := c.SetEnabled(r.Context(), id, req.Enable); err != nil {
-				writeErr(w, err)
-				return
-			}
-			// тумблер служебной группы каскада меняет и автомат умного
-			// каскада - держим зеркало-стейт в согласии с MT (86-док)
-			s.engine.SmartCascadeSyncToggle(id, req.Enable)
-			writeJSON(w, http.StatusOK, map[string]string{"ok": "ok"})
-			return
-		}
-	}
-	found := false
-	if !s.autoSaveOn() {
-		// 114-док: тумблер копится в черновике
-		if err := s.draftMutate(r.Context(), func(groups []magitrickle.Group) []magitrickle.Group {
-			for i := range groups {
-				if groups[i].ID != id {
-					continue
-				}
-				found = true
-				groups[i].Enable = req.Enable
-				break
-			}
-			return groups
-		}); err != nil {
-			writeErr(w, err)
-			return
-		}
-		if !found {
-			http.NotFound(w, r)
-			return
-		}
-		s.draftResponse(w, http.StatusOK, map[string]string{"ok": "ok"})
-		return
-	}
-	err := s.mtApplyGroups(r.Context(), func(groups []magitrickle.Group) bool {
-		for i := range groups {
-			if groups[i].ID != id {
-				continue
-			}
-			found = true
-			if groups[i].Enable == req.Enable {
-				return false
-			}
-			groups[i].Enable = req.Enable
-			return true
-		}
-		return false
-	})
+	found, draftMode, err := s.toggleGroupInternal(r.Context(), id, req.Enable)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -750,7 +742,66 @@ func (s *Server) mtToggleGroup(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if draftMode {
+		// ответ черновика несёт его состояние (114-док): тест мутации
+		// держится именно на этом
+		s.draftResponse(w, http.StatusOK, map[string]string{"ok": "ok"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"ok": "ok"})
+}
+
+// toggleGroupInternal - тумблер группы без HTTP: каскад - SetEnabled с
+// зеркалом умного каскада, иначе черновик (114-док) или рантайм MT.
+// Используется и панелью, и авто-выключением сирот (orphanSweep).
+// draftMode - мутация легла в черновик: ответ должен нести его стейт
+func (s *Server) toggleGroupInternal(ctx context.Context, id string, enable bool) (found bool, draftMode bool, err error) {
+	if c := s.casc(); c != nil {
+		if _, isCasc := s.store.CascadeByGroup(id); isCasc {
+			if err := c.SetEnabled(ctx, id, enable); err != nil {
+				return false, false, err
+			}
+			// тумблер служебной группы каскада меняет и автомат умного
+			// каскада - держим зеркало-стейт в согласии с MT (86-док)
+			s.engine.SmartCascadeSyncToggle(id, enable)
+			return true, false, nil
+		}
+	}
+	if !s.autoSaveOn() {
+		// 114-док: тумблер копится в черновике
+		if err := s.draftMutate(ctx, func(groups []magitrickle.Group) []magitrickle.Group {
+			for i := range groups {
+				if groups[i].ID != id {
+					continue
+				}
+				found = true
+				groups[i].Enable = enable
+				break
+			}
+			return groups
+		}); err != nil {
+			return false, true, err
+		}
+		return found, true, nil
+	}
+	err = s.mtApplyGroups(ctx, func(groups []magitrickle.Group) bool {
+		for i := range groups {
+			if groups[i].ID != id {
+				continue
+			}
+			found = true
+			if groups[i].Enable == enable {
+				return false
+			}
+			groups[i].Enable = enable
+			return true
+		}
+		return false
+	})
+	if err != nil {
+		return false, false, err
+	}
+	return found, false, nil
 }
 
 func (s *Server) mtDeleteGroup(w http.ResponseWriter, r *http.Request) {

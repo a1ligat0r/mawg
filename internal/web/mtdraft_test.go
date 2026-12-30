@@ -62,6 +62,13 @@ func TestMTDraftDirty(t *testing.T) {
 			cur[0].Interface = "nwg1"
 			return cur
 		}, 1},
+		{"IP Override", func(cur []magitrickle.Group) []magitrickle.Group {
+			cur[0].IpOverride = &magitrickle.GroupOverride{
+				Enabled: false,
+				Rules:   []magitrickle.OverrideRule{{Sources: []string{"1.2.3.4/32"}, Target: "::1"}},
+			}
+			return cur
+		}, 1},
 		{"удалённое правило", func(cur []magitrickle.Group) []magitrickle.Group {
 			cur[0].Rules = cur[0].Rules[:1]
 			return cur
@@ -379,4 +386,167 @@ func TestMTDraftRollbackClosesDraft(t *testing.T) {
 		t.Fatal("MT изменился при черновике")
 	} // группа осталась в исходном включённом состоянии
 
+}
+
+// привязка - операционная функция: Применить в окне пишет в MT напрямую
+// даже при выключенном автосохранении, черновик лечится версией рантайма
+// (прод-кейс 18.12.2026)
+func TestOverridePutWritesDirectlyWithAutosaveOff(t *testing.T) {
+	ts, mtState, st := newDraftTestServer(t)
+	draftFixture(t, mtState)
+	mtState.mu.Lock()
+	mtState.mtVersion = "0.8.2-rev27-mawg-dev"
+	mtState.mu.Unlock()
+	if err := st.SetAutoSaveMT(false); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"enabled":true,"rules":[{"sources":["149.154.175.100/32"],"target":"2001:b28:f23d:f003::a"}],"addGroupSubnets":["149.154.175.100/32"]}`
+	if code, raw := httpDo(t, ts.URL, "PUT", "/api/v1/mt/groups/g1/override", body); code != http.StatusOK {
+		t.Fatalf("combined override PUT: %d %s", code, raw)
+	}
+	mtState.mu.Lock()
+	if mtState.writes == 0 {
+		mtState.mu.Unlock()
+		t.Fatal("PUT не дошёл до MT при выключенном автосохранении")
+	}
+	active := mtState.groups[0]
+	mtState.mu.Unlock()
+	if active.IpOverride == nil || !active.IpOverride.Enabled || len(active.IpOverride.Rules) != 1 {
+		t.Fatalf("ipOverride не применён в MT: %+v", active.IpOverride)
+	}
+	if len(active.Rules) != 2 || active.Rules[1].Rule != "149.154.175.100/32" {
+		t.Fatalf("подсеть классификации не добавлена: %+v", active.Rules)
+	}
+	// черновик вылечен версией рантайма: panel-Сохранить не откатит
+	// привязку и подсети
+	code, raw := httpDo(t, ts.URL, "GET", "/api/v1/mt/groups", "")
+	if code != http.StatusOK {
+		t.Fatalf("get draft groups: %d %s", code, raw)
+	}
+	var view struct {
+		Groups []magitrickle.Group `json:"groups"`
+	}
+	if err := json.Unmarshal([]byte(raw), &view); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range view.Groups {
+		if g.ID != "g1" {
+			continue
+		}
+		if g.IpOverride == nil || !g.IpOverride.Enabled || len(g.Rules) != 2 {
+			t.Fatalf("черновик не вылечен рантаймом: %+v", g)
+		}
+		return
+	}
+	t.Fatalf("g1 не найден в черновике: %s", raw)
+}
+
+// подсети классификации дедуплицируются против правил группы: привязка
+// пишется напрямую в MT (ID новым правилам назначает MT)
+func TestOverridePutAddsMultipleCoverageSubnetsUniqueIDs(t *testing.T) {
+	ts, mtState, st := newDraftTestServer(t)
+	draftFixture(t, mtState)
+	mtState.mu.Lock()
+	mtState.mtVersion = "0.8.2-rev27-mawg-dev"
+	mtState.mu.Unlock()
+	if err := st.SetAutoSaveMT(false); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"enabled":true,"rules":[{"sources":["149.154.175.100/32","149.154.175.101/32"],"target":"2001:b28:f23d:f003::a"}],"addGroupSubnets":["149.154.175.100/32","149.154.175.101/32"]}`
+	if code, raw := httpDo(t, ts.URL, "PUT", "/api/v1/mt/groups/g1/override", body); code != http.StatusOK {
+		t.Fatalf("combined override PUT: %d %s", code, raw)
+	}
+	mtState.mu.Lock()
+	defer mtState.mu.Unlock()
+	active := mtState.groups[0]
+	// доменное правило фикстуры + обе подсети (дубль в addGroupSubnets
+	// и правилах привязки схлопнут)
+	if len(active.Rules) != 3 {
+		t.Fatalf("правила группы после привязки: %+v", active.Rules)
+	}
+	subnets := map[string]int{}
+	for _, rule := range active.Rules {
+		if rule.Type == "subnet" {
+			subnets[rule.Rule]++
+		}
+	}
+	if subnets["149.154.175.100/32"] != 1 || subnets["149.154.175.101/32"] != 1 {
+		t.Fatalf("подсети классификации задублированы или потеряны: %+v", active.Rules)
+	}
+}
+
+// интерфейс наборной группы принадлежит набору, ipOverride - окну
+// привязки: оба движково-владельческие, черновик при применении берёт
+// их из рантайма, а не из своей устаревшей копии (прод-кейс 18.12:
+// набор перевёл telegram на warp, черновик держал tun3)
+func TestDraftMergeTakesBundledInterfaceFromRuntime(t *testing.T) {
+	draft := []magitrickle.Group{
+		{ID: "g1", Name: "телега", Interface: "tun3", Enable: true,
+			IpOverride: &magitrickle.GroupOverride{Enabled: true}},
+		{ID: "g2", Name: "обычная", Interface: "awg0", Enable: true},
+	}
+	current := []magitrickle.Group{
+		{ID: "g1", Name: "телега", Interface: "nwg2", Enable: true,
+			IpOverride: &magitrickle.GroupOverride{Enabled: false}},
+		{ID: "g2", Name: "обычная", Interface: "awg0", Enable: true},
+	}
+	merged := draftMerge(draft, current, map[string]bool{"g1": true})
+	if len(merged) != 2 {
+		t.Fatalf("merged = %d групп", len(merged))
+	}
+	g1 := merged[0]
+	if g1.Interface != "nwg2" {
+		t.Fatalf("наборная группа вернула устаревший интерфейс: %+v", g1)
+	}
+	if g1.IpOverride == nil || g1.IpOverride.Enabled {
+		t.Fatalf("ipOverride не взят из рантайма: %+v", g1.IpOverride)
+	}
+	if g2 := merged[1]; g2.Interface != "awg0" {
+		t.Fatalf("интерфейс не-наборной группы испорчен: %+v", g2)
+	}
+}
+
+// отображение при активном черновике: интерфейс наборной группы
+// показывается из рантайма, правки пользователя черновика видны рядом
+func TestMTGetGroupsShowsBundledRuntimeInterface(t *testing.T) {
+	ts, mtState, st := newDraftTestServer(t)
+	draftFixture(t, mtState)
+	if err := st.SetAutoSaveMT(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateBundle(store.Bundle{Name: "tg", Members: []string{"warp"}, Groups: []string{"g1"}}); err != nil {
+		t.Fatal(err)
+	}
+	// правка в черновик (создаёт черновик с копией g1 на awg0)
+	if code, raw := httpDo(t, ts.URL, "POST", "/api/v1/mt/groups/g1/enable", `{"enable":false}`); code != 200 {
+		t.Fatalf("toggle: status %d, body %s", code, raw)
+	}
+	// фон (набор) двигает интерфейс в MT мимо черновика
+	mtState.mu.Lock()
+	mtState.groups[0].Interface = "nwg2"
+	mtState.mu.Unlock()
+
+	code, raw := httpDo(t, ts.URL, "GET", "/api/v1/mt/groups", "")
+	if code != 200 {
+		t.Fatalf("mt/groups: status %d, body %s", code, raw)
+	}
+	var out struct {
+		Groups []magitrickle.Group `json:"groups"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range out.Groups {
+		if g.ID != "g1" {
+			continue
+		}
+		if g.Interface != "nwg2" {
+			t.Fatalf("карточка показывает устаревший интерфейс наборной группы: %+v", g)
+		}
+		if g.Enable {
+			t.Fatalf("правка черновика (выключение) пропала: %+v", g)
+		}
+		return
+	}
+	t.Fatalf("g1 не найден в payload: %s", raw)
 }

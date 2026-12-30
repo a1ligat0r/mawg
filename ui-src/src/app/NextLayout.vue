@@ -18,12 +18,21 @@ onBeforeUnmount(stop);
 
 // Липкая шапка на десктопе (просьба пользователя: листаешь - панель
 // остаётся сверху, вкладки и поиск всегда под рукой): при скролле
-// сжимается в одну строку - строка меты прячется, паддинги меньше.
+// сжимается - мета скрывается с сохранением места, паддинг чуть меньше.
+// Сжатие по гистерезису (вкл > 48, выкл < 12). Место меты резервируется
+// (visibility вместо display): сжатая шапка почти не меняет высоту
+// (дельта ~4px от паддинга) - иначе на границе браузер под clamp'ом
+// высоты листал позицию обратно, класс флапал на любой полосе, которая
+// меньше дельты переноса строки меты (кейс владельца 18-19.12.2026).
 const scrolled = ref(false);
 const onScroll = () => {
-  scrolled.value = window.scrollY > 8;
+  const y = window.scrollY;
+  scrolled.value = scrolled.value ? y > 12 : y > 48;
 };
-onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
+onMounted(() => {
+  scrolled.value = window.scrollY > 48;
+  window.addEventListener('scroll', onScroll, { passive: true });
+});
 onBeforeUnmount(() => window.removeEventListener('scroll', onScroll));
 
 // Мобильное меню: НЕ в шапке (растягивало её), а кнопкой внизу справа
@@ -407,8 +416,10 @@ header h1 {
     padding: 6px 10px;
     box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
   }
+  /* visibility, не display: сжатая шапка обязана сохранить высоту -
+     дельта высоты и порождает флап класса на границе скролла */
   header.scrolled .meta {
-    display: none;
+    visibility: hidden;
   }
 }
 nav {

@@ -47,6 +47,46 @@ func (s *Store) MutateDegraded(fn func(map[string]DegradedGroup)) error {
 	return nil
 }
 
+// MutateBindingSuspended - флаг автоприостановки привязки группы.
+func (s *Store) MutateBindingSuspended(id string, suspended bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.BindingSuspended == nil {
+		s.state.BindingSuspended = map[string]bool{}
+	}
+	if suspended {
+		s.state.BindingSuspended[id] = true
+	} else {
+		delete(s.state.BindingSuspended, id)
+	}
+	data, err := json.Marshal(&s.state)
+	if err != nil {
+		return err
+	}
+	if string(data) == s.lastStateJSON {
+		return nil
+	}
+	if err := s.saveLocked(filepath.Join(s.base, "state.json"), &s.state); err != nil {
+		return err
+	}
+	s.lastStateJSON = string(data)
+	return nil
+}
+
+// BindingSuspended - группы с автоприостановленной привязкой (нет
+// рабочего IPv6 на текущем интерфейсе).
+func (s *Store) BindingSuspended() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]bool{}
+	for k, v := range s.state.BindingSuspended {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
 func (s *Store) DegradedGroups() map[string]DegradedGroup {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -203,6 +243,9 @@ func (s *Store) createPool(name string, settings PoolSettings, freeConfig *wgcon
 	if !ValidProbeTarget(settings.WithDefaults().ProbeHost) {
 		return Pool{}, fmt.Errorf("цель пробы должна быть публичным IPv4-адресом или http(s)-ссылкой, получено: %q", settings.ProbeHost)
 	}
+	if !ValidIPv6ProbeConfig(settings.ProbeV6) {
+		return Pool{}, fmt.Errorf("IPv6-проба должна использовать публичный IPv6-адрес и ICMP")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, p := range s.root.Pools {
@@ -242,7 +285,7 @@ func (s *Store) createPool(name string, settings PoolSettings, freeConfig *wgcon
 			os.Remove(path)
 			return Pool{}, errors.New("не удалось сохранить конфиг Amnezia Free")
 		}
-		pool.Configs = []ManagedConfig{{File: file, Original: "Amnezia Free", Endpoint: cfg.Endpoint(), PublicKey: cfg.Peer.PublicKey, Addresses: cfg.Addresses, Enabled: true, Awg: freeConfig.Config.AwgLevel()}}
+		pool.Configs = []ManagedConfig{{File: file, Original: "Amnezia Free", Endpoint: cfg.Endpoint(), PublicKey: cfg.Peer.PublicKey, Addresses: cfg.Addresses, Enabled: true, Awg: freeConfig.Config.AwgLevel(), AwgVer: freeConfig.Config.AwgVer()}}
 	}
 	root := s.root
 	root.Pools = append(append([]Pool{}, s.root.Pools...), pool)
@@ -260,6 +303,9 @@ func (s *Store) createPool(name string, settings PoolSettings, freeConfig *wgcon
 func (s *Store) UpdatePool(name string, settings PoolSettings) error {
 	if !ValidProbeTarget(settings.WithDefaults().ProbeHost) {
 		return fmt.Errorf("цель пробы должна быть публичным IPv4-адресом или http(s)-ссылкой, получено: %q", settings.ProbeHost)
+	}
+	if !ValidIPv6ProbeConfig(settings.ProbeV6) {
+		return fmt.Errorf("IPv6-проба должна использовать публичный IPv6-адрес и ICMP")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -351,6 +397,7 @@ func (s *Store) AddConfigs(pool string, configs []wgconf.NamedConfig) (added int
 			Enabled:   true,
 			Addresses: nc.Config.Addresses,
 			Awg:       nc.Config.AwgLevel(),
+			AwgVer:    nc.Config.AwgVer(),
 		})
 		added++
 	}
@@ -449,6 +496,57 @@ func (s *Store) RemoveConfig(pool, file string) error {
 		return fmt.Errorf("конфиг %q не найден в пуле %q", file, pool)
 	}
 	return fmt.Errorf("пул %q не найден", pool)
+}
+
+// RemoveConfigs - массовое удаление конфигов пула: одна запись конфига
+// на диск (по одному это 131 перезапись на mipsle - прод 20.12: пул proton
+// с забаненными конфигами). files == nil значит все. Возвращает сколько
+// удалено. Активный конфиг удаляется вместе с остальными: пул тут же
+// переприменит следующий или уйдёт во фоллбэк.
+func (s *Store) RemoveConfigs(pool string, files []string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.root.Pools {
+		if s.root.Pools[i].Name != pool {
+			continue
+		}
+		if s.root.Pools[i].Premium {
+			return 0, errors.New("конфиги Premium удаляются только вместе с пулом")
+		}
+		want := map[string]bool{}
+		for _, f := range files {
+			want[f] = true
+		}
+		kept := make([]ManagedConfig, 0, len(s.root.Pools[i].Configs))
+		var removed []string
+		for _, c := range s.root.Pools[i].Configs {
+			if files == nil || want[c.File] {
+				removed = append(removed, c.File)
+				continue
+			}
+			kept = append(kept, c)
+		}
+		if len(removed) == 0 {
+			return 0, nil
+		}
+		s.root.Pools[i].Configs = kept
+		if err := s.saveLocked(filepath.Join(s.base, "config.json"), s.root); err != nil {
+			return 0, err
+		}
+		// файлы - после записи конфига: неудачное удаление файла не
+		// оставляет пул с конфигом, которого нет на диске
+		var failed []string
+		for _, f := range removed {
+			if err := os.Remove(filepath.Join(s.PoolDir(pool), f)); err != nil && !os.IsNotExist(err) {
+				failed = append(failed, f)
+			}
+		}
+		if len(failed) > 0 {
+			return len(removed) - len(failed), fmt.Errorf("не удалось удалить файлы: %s", strings.Join(failed, ", "))
+		}
+		return len(removed), nil
+	}
+	return 0, fmt.Errorf("пул %q не найден", pool)
 }
 
 func (s *Store) SetConfigEnabled(pool, file string, enabled bool) error {

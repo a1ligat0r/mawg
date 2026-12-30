@@ -3,6 +3,7 @@ package web
 // Хендлеры/логика системных зависимостей (из server.go).
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -41,6 +42,7 @@ func (s *Server) systemCheck() provision.Result {
 	}
 	// MagiTrickle: opkg-версия пакета != ревизии нашего бинаря (форк
 	// ставится поверх пакета) - показываем реальную
+	s.rescueMagitrickle(res.Items)
 	s.enrichMagitrickleVersion(res.Items)
 	// AGH-коллектор ставится из GitHub Releases; действие установки проходит
 	// через общий поток зависимостей, как у sniq.
@@ -82,6 +84,33 @@ func (s *Server) systemCheck() provision.Result {
 	return res
 }
 
+// rescueMagitrickle - живой демон MT при отсутствии записи в opkg/apk
+// (ручная установка, снесённая запись после сбоя установки): строка
+// зависимостей «нет - установить» рядом с работающим MT путала
+// пользователей и звала установку поверх живого демона (жалобы 24.12,
+// v0.9.0). Живой демон - главная правда: «установлен» с версией из его
+// API; версию и действия обновления достроит enrichMagitrickleVersion.
+// Мёртвый демон не спасаем: установка остаётся путём восстановления.
+func (s *Server) rescueMagitrickle(items []provision.Item) {
+	if s.mt == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !s.mt.Available(ctx) {
+		return
+	}
+	for i := range items {
+		if items[i].ID != "magitrickle" || items[i].Installed {
+			continue
+		}
+		items[i].Installed = true
+		items[i].Version = s.mtRealVersion(ctx)
+		items[i].Action, items[i].ActionLabel, items[i].Confirm = "", "", ""
+		items[i].Note = "работает; установлен вне пакетного менеджера - записи в opkg/apk нет"
+	}
+}
+
 func (s *Server) getSystemCheck(w http.ResponseWriter, r *http.Request) {
 	// панель опрашивает проверку зависимостей каждые 60с, а каждая проверка
 	// гоняет opkg/apk-пайплайны и version-запуски - на слабом роутере это
@@ -102,11 +131,19 @@ func (s *Server) postSystemInstall(w http.ResponseWriter, r *http.Request) {
 		// влезает в tmpfs и RAM, иначе ПЗУ/флешка) | "disk" (всегда ПЗУ -
 		// не занимать оперативную память; слово владельца 11.2026)
 		Workdir string `json:"workdir"`
+		// Progress - токен хода скачивания: панель генерирует заранее и
+		// опрашивает /system/install/progress?id= во время установки
+		Progress string `json:"progress"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
 		s.store.LogEvent("system", "install", "установка не запущена: кривой запрос")
 		writeErr(w, fmt.Errorf("не указан id компонента"))
 		return
+	}
+	if req.Progress != "" {
+		s.installProgress.start(req.Progress)
+		defer s.installProgress.finish(req.Progress)
+		r = r.WithContext(context.WithValue(r.Context(), ctxProgressToken{}, req.Progress))
 	}
 	// "auto" - синоним "" (диалог установки слал литерал; регрессия
 	// 10.3-10.5: установка lx падала «workdir: пусто (авто) или disk»)

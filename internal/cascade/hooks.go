@@ -15,6 +15,17 @@ func (m *Manager) chainName(groupID string) string {
 	return "MT_" + groupID
 }
 
+// forkSharedOutputChain - общая OUTPUT-цепочка форка (rev27, PR mt#2):
+// групповые OUTPUT-джампы живут ВНУТРЬ неё, в builtin OUTPUT один
+// прыжок -j MT_OUTPUT. Это топология форка, а не протухший хук: снос
+// прыжка свипом ронял bulk-PUT (500), рестарт MT застревал на CHAIN_DEL
+// busy и OUTPUT-классификация форка умирала до ручного вмешательства
+// (живая проверка owrt 0.62, 16.12.2026). С прод 21.12 каскад этой
+// топологии уступает (forkOutputJump): пока у группы есть прыжок из
+// MT_OUTPUT, роутерный трафик классифицирует форк, а наш builtin-хук -
+// дубль, который reconcile форка сносит каждые 30с.
+const forkSharedOutputChain = "MT_OUTPUT"
+
 func (m *Manager) ipt(args ...string) (string, error) {
 	if m.iptRun != nil {
 		return m.iptRun(args...)
@@ -34,6 +45,19 @@ func (m *Manager) HookPresent(groupID string) bool {
 		return false
 	}
 	return strings.Contains(out, "-j "+m.chainName(groupID)+"\n") || strings.HasSuffix(strings.TrimSpace(out), "-j "+m.chainName(groupID))
+}
+
+// forkOutputJump - форк сам прыгает группу из общей цепочки MT_OUTPUT
+// (топология rev27+): роутерный трафик классифицирует он, наш builtin-хук
+// - дубль. Ошибку чтения считаем «нет» (старая топология без MT_OUTPUT):
+// хук остаётся нашим, как раньше.
+func (m *Manager) forkOutputJump(groupID string) bool {
+	out, err := m.ipt("-t", "mangle", "-S", forkSharedOutputChain)
+	if err != nil {
+		return false
+	}
+	jump := "-j " + m.chainName(groupID)
+	return strings.Contains(out, jump+"\n") || strings.HasSuffix(strings.TrimSpace(out), jump)
 }
 
 func (m *Manager) ChainExists(groupID string) bool {
@@ -95,6 +119,8 @@ func (m *Manager) endMutate() {
 }
 
 // outputMTJumps - какие MT_-цепочки сейчас прыгаются из mangle OUTPUT.
+// Прыжок -j MT_OUTPUT (общая цепочка форка, rev27+) пропускаем: это не
+// хук группы и не мусор.
 func (m *Manager) outputMTJumps() []string {
 	out, err := m.ipt("-t", "mangle", "-S", "OUTPUT")
 	if err != nil {
@@ -107,7 +133,7 @@ func (m *Manager) outputMTJumps() []string {
 			continue
 		}
 		for _, f := range strings.Fields(ln) {
-			if strings.HasPrefix(f, "MT_") {
+			if strings.HasPrefix(f, "MT_") && f != forkSharedOutputChain {
 				refs = append(refs, f)
 			}
 		}
@@ -252,6 +278,20 @@ func (m *Manager) SyncHooks() {
 		if wrapper {
 			continue
 		}
+		if m.forkOutputJump(c.Group) {
+			// топология rev27+: форк сам прыгает группу из MT_OUTPUT и
+			// роутерный трафик классифицирует он. Наш builtin-хук - дубль,
+			// который reconcile форка сносит каждые 30с как legacy-мусор
+			// (прод 21.12: мигание и событие каждую минуту). Снимаем свой
+			// и не трогаем цепочку: исключения переехали в правила группы
+			// (BuildRules вычитает эндпоинты via)
+			if m.HookPresent(c.Group) {
+				if err := m.HookRemove(c.Group); err != nil {
+					m.log("cascade", "hook", "не снял дубль хука: "+err.Error())
+				}
+			}
+			continue
+		}
 		if err := m.HookAdd(c.Group); err != nil {
 			m.log("cascade", "hook", "не поставил хук: "+err.Error())
 			continue
@@ -271,7 +311,15 @@ func (m *Manager) SyncHooks() {
 		if wrapper {
 			continue
 		}
-		if err := m.HookAdd(id); err != nil {
+		if m.forkOutputJump(id) {
+			// топология rev27+: форк классифицирует роутерный трафик сам
+			// (см. ветку каскадов выше) - наш хук только вызывает мигание
+			if m.HookPresent(id) {
+				if err := m.HookRemove(id); err != nil {
+					m.log("policy", "hook", "не снял дубль роутерного хука: "+err.Error())
+				}
+			}
+		} else if err := m.HookAdd(id); err != nil {
 			m.log("policy", "hook", "не поставил роутерный хук: "+err.Error())
 			continue
 		}

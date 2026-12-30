@@ -82,13 +82,14 @@ func (p *ProbeConfig) Empty() bool {
 }
 
 type PoolSettings struct {
-	ProbeHost        string `json:"probeHost"`
-	CheckIntervalSec int    `json:"checkIntervalSec"`
-	FailThreshold    int    `json:"failThreshold"`
-	CooldownMin      int    `json:"cooldownMin"`
-	Fallback         string `json:"fallback"`
-	Keepalive        int    `json:"keepalive"`
-	MaxRTTms         int    `json:"maxRttMs,omitempty"`
+	ProbeHost        string       `json:"probeHost"`
+	ProbeV6          *ProbeConfig `json:"probeV6,omitempty"`
+	CheckIntervalSec int          `json:"checkIntervalSec"`
+	FailThreshold    int          `json:"failThreshold"`
+	CooldownMin      int          `json:"cooldownMin"`
+	Fallback         string       `json:"fallback"`
+	Keepalive        int          `json:"keepalive"`
+	MaxRTTms         int          `json:"maxRttMs,omitempty"`
 
 	Platform           string `json:"platform"`
 	KeeneticSlot       string `json:"keeneticSlot,omitempty"`
@@ -221,6 +222,11 @@ type GatewayCountry struct {
 
 func (s PoolSettings) WithDefaults() PoolSettings {
 	out := s
+	if out.ProbeV6 != nil {
+		norm := *out.ProbeV6
+		norm.Type = ProbeTypeICMP
+		out.ProbeV6 = &norm
+	}
 	if out.ProbeHost == "" {
 		out.ProbeHost = "1.1.1.1"
 	}
@@ -276,6 +282,9 @@ type ManagedConfig struct {
 	// панель по нему выбирает кнопки скачивания (3.x - без преобразований,
 	// слово владельца: «до ВГ смысла нет»).
 	Awg string `json:"awg,omitempty"`
+	// AwgVer - минимальная версия AmneziaWG: wg | awg2.0 | awg3.0 | awg3.1
+	// (wgconf.AwgVersionOf); панель рисует её чипом у имени конфига
+	AwgVer string `json:"awgVer,omitempty"`
 }
 
 type Pool struct {
@@ -362,11 +371,19 @@ type GroupPolicy struct {
 	Iface  string `json:"iface,omitempty"` // для OnDead == "iface"
 
 	SourcesMode   string   `json:"sourcesMode,omitempty"`   // "" | "all" | "all+router" | "list"
+	// TgCheck - чекер Telegram для группы с адресами DC: "" | "off".
+	// Пусто = включён (детект по подсетям DC предлагает, а не навязывает:
+	// пользователю телеграм может быть нужен не в ущерб остальным сервисам,
+	// слово владельца 20.12.2026). Выключенная группа не входит и в кандидаты.
+	TgCheck       string   `json:"tgCheck,omitempty"`
 	Sources       []string `json:"sources,omitempty"`       // список юзера для "list"
 	SourcesRouter bool     `json:"sourcesRouter,omitempty"` // "list": включить адреса роутера
 }
 
 func (p GroupPolicy) Default() bool { return p.OnDead == "" }
+
+// TgCheckOff - чекер Telegram для группы выключен пользователем.
+func (p GroupPolicy) TgCheckOff() bool { return p.TgCheck == "off" }
 
 // SourcesEmpty - источниковый режим не задан или дефолтный (вся локалка,
 // без роутера): запись политики с таким режимом хранить не нужно.
@@ -430,9 +447,10 @@ const (
 )
 
 type IfaceEntry struct {
-	Device string       `json:"device"`
-	Mode   string       `json:"mode"`
-	Probe  *ProbeConfig `json:"probe,omitempty"`
+	Device  string       `json:"device"`
+	Mode    string       `json:"mode"`
+	Probe   *ProbeConfig `json:"probe,omitempty"`
+	ProbeV6 *ProbeConfig `json:"probeV6,omitempty"`
 }
 
 // IPAllow - запись allowlist панели с тумблером: выключенная запись
@@ -724,6 +742,10 @@ type StateFile struct {
 	Pools          map[string]*PoolState    `json:"pools"`
 	Bundles        map[string]*BundleState  `json:"bundles,omitempty"`
 	DegradedGroups map[string]DegradedGroup `json:"degradedGroups,omitempty"`
+	// BindingSuspended - привязка группы автоприостановлена: текущий
+	// интерфейс без рабочего IPv6 (слово владельца 19.12.2026 - порядок
+	// набора важнее v6, привязка включается сама при появлении v6)
+	BindingSuspended map[string]bool `json:"bindingSuspended,omitempty"`
 }
 
 type Event struct {

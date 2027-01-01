@@ -79,6 +79,11 @@ regexes = [
 # собранный UI-бандл): правило IPv4 их не проверяет, остальные правила
 # gitleaks (ключи/токены) продолжают работать.
 paths = [
+  '''^internal/rotator/agh_test\.go$''', # synthetic IPv4 values in test fixtures
+  '''^internal/rotator/agh_contract_test\.go$''', # synthetic IPv4 values in test fixtures
+  # файл живёт только в ветке feat/agh-inproc, но CI сканирует историю всех веток
+  '''^internal/agh/source_test\.go$''', # synthetic IPv4 values in test fixtures
+  '''^internal/agh/probe_test\.go$''', # synthetic IPv4 values in test fixtures
   '''^internal/warp/sites_data\.go$''',
   '''^internal/warp/endpoints\.go$''',
   '''^internal/magitrickle/data/allow-domains/''',
